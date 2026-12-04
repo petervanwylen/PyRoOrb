@@ -201,8 +201,8 @@ def unpack_comet(core):
 # ------------------------------------------------------------- every form, both directions
 # THE central converter (2026-11-28): pack_any / unpack_any take EVERY designation form the
 # project meets -- numbers (incl. '~'), asteroid provisionals (incl. '_'), surveys, comets
-# (numbered, comet-form provisional, asteroid-form provisional, fragments) and natural-
-# satellite provisionals -- and is_packed says whether a string is EXACTLY a packing.  Both
+# (numbered, comet-form provisional, asteroid-form provisional, fragments) and natural
+# satellites (numbered and provisional) -- and is_packed says whether a string is EXACTLY a packing.  Both
 # directions used to live apart (pack in obs80.pack_designation, unpack in
 # obs_sources.ensure_unpacked, each with its own comet-letter list); those are now thin
 # wrappers that keep their old "unrecognised -> returned unchanged" fallback.  New code
@@ -214,6 +214,25 @@ def unpack_comet(core):
 #: shares the packed shape but is not a comet; callers that need it add it.
 COMET_TYPES = "CPDXAI"
 _B62_HIGH = _B62[10:]          # base-62 high digit of a packed number: any letter
+
+
+#: The planets whose satellites the MPC numbers in packed form (planet letter + number + 'S').
+SATELLITE_PLANETS = {"J": "Jupiter", "S": "Saturn", "U": "Uranus", "N": "Neptune"}
+_ROMAN = (("C", 100), ("XC", 90), ("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5),
+          ("IV", 4), ("I", 1))
+
+
+def _roman(s):
+    """The value of a Roman numeral up to 399 ('XIII' -> 13), or None."""
+    n, rest = 0, s.upper()
+    for sym, val in _ROMAN:
+        while rest.startswith(sym):
+            n, rest = n + val, rest[len(sym):]
+    back, k = "", n
+    for sym, val in _ROMAN:
+        while k >= val:
+            back, k = back + sym, k - val
+    return n if n and not rest and back == s.upper() else None
 
 
 def looks_packed(s):
@@ -252,7 +271,9 @@ def pack_any(desig):
       * asteroid-form provisional later flagged cometary -- 'P/2023 JN16' -> the bare
         'K23J16N' the MPC files (the type travels separately; a fragment has no slot);
       * natural-satellite provisional -- 'S/2021 J 7' -> 'SK21J070' (packed like a
-        comet core, the planet letter in the half-month slot; find_orb xdesig.txt)."""
+        comet core, the planet letter in the half-month slot; find_orb xdesig.txt);
+      * numbered natural satellite -- 'Neptune 2' (the form the MPC's observation records
+        carry) or 'Neptune II' -> 'N002S'."""
     s = str(desig or "").strip()
     if not s:
         return None
@@ -292,6 +313,12 @@ def pack_any(desig):
     if m:
         packed = pack_comet("%s %s%s" % (m.group(1), m.group(2).upper(), m.group(3)))
         return "S" + packed if packed is not None else None
+    m = re.fullmatch(r"(%s) ([0-9]{1,3}|[IVXLC]+)" % "|".join(SATELLITE_PLANETS.values()), s,
+                     re.IGNORECASE)
+    if m:
+        num = int(m.group(2)) if m.group(2).isdigit() else _roman(m.group(2))
+        if num and num <= 999:
+            return "%s%03dS" % (m.group(1)[0].upper(), num)
     return None
 
 
@@ -313,6 +340,9 @@ def unpack_any(packed):
         if core:
             year, rest = core.split()
             return f"S/{year} {rest[0]} {rest[1:]}"
+    m = re.fullmatch(r"([JSUN])(\d{3})S", s)
+    if m and int(m.group(2)):
+        return "%s %d" % (SATELLITE_PLANETS[m.group(1)], int(m.group(2)))
     m = re.fullmatch(r"(\d{4})([%s])([a-z]{0,2})" % COMET_TYPES, s)
     if m and int(m.group(1)):
         return f"{int(m.group(1))}{m.group(2)}" + (f"-{m.group(3).upper()}" if m.group(3) else "")

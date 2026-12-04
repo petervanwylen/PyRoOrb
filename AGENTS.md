@@ -29,7 +29,8 @@ only with a measurement, and update its line here when you do.
 - `mpcorb.py` — cached MPCORB + `sample_asteroids(n, …)` filtered random sampler.
 - `skycheck/` — the sky check (MPChecker-style): `catalogue.py` (MPCORB + comets in perihelion
   form, memory-mapped, versioned builds), `conic.py` (vectorised universal-variable two-body),
-  `check.py` (quick pass + ASSIST precise pass), `neocp.py`, `webaddon.py` (`/skycheck`),
+  `check.py` (quick pass + ASSIST precise pass), `neocp.py`, `natsat.py` (the giant planets'
+  outer irregular satellites), `webaddon.py` (`/skycheck`),
   `pyroorb-skycheck`; public as `check_field` / `identify_tracklets`.
 - `itf/` — ITF search (seed fit → corridor → candidates from `itf.itf_tracklets` → ML-ranked
   trial linkages → recursion → gates → MPC identification JSON, dry-run by default). Needs your
@@ -325,6 +326,13 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 - **A tracklet is checked once, against ALL its positions** (`skycheck.identify`): match =
   mean offset <= 30" (comets 120") and motion rms <= 4" (+30% of the track for >= 10"/min);
   several matches identify only when the nearest is 3x and 2" nearer (`skycheck._choose`).
+- **Natural satellites are a separate small catalogue, on by default** (`skycheck.natsat`,
+  `satellites=` of `check_field` / `identify`): the MPC's Natural Satellites Ephemeris Service
+  gives planetocentric elements of the outer irregular satellites only (no regular moon), each
+  becomes a heliocentric state on the planet's DE440 barycentre at its epoch, and ASSIST carries
+  it (daily states stored; never a heliocentric conic). Measured: median 0.5" from JPL Horizons
+  over two years, 389 of 392 published satellite tracklets named, none wrongly. Without
+  elements (no network, no cached copy) a check runs without them and says how many it had.
 - **The sky check's reach is the caller's** (`max_days=` of `check_field` / `identify`, default
   no limit): beyond it a field raises `TooFarFromEpoch`, a tracklet comes back `refused` (no
   candidates, never a "no match"). Only the `/skycheck` web page caps its visitors, with

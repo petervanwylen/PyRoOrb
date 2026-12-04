@@ -13,7 +13,8 @@ from pyroorb.web.addons import MenuLink, WebAddon
 from pyroorb.web import errors
 
 REFRESH_S = 60.0            # the background loop's tick (each step downloads only when due:
-                            # the catalogue daily, the NEOCP half-hourly while asked for)
+                            # the catalogue and the satellite elements daily, the NEOCP
+                            # half-hourly while asked for)
 NEOCP_WANTED_S = 86400.0    # the NEOCP is kept current while a request asked for it this recently
 MAX_OBS = 3000              # an identify request's observations (keeps a check inside the
                             # web deadline: ~25 ms a tracklet, a few hundred tracklets)
@@ -31,7 +32,7 @@ def _jsonable(x):
 
 
 def _refresh_loop():
-    from pyroorb.skycheck import catalogue, neocp
+    from pyroorb.skycheck import catalogue, natsat, neocp
     while True:
         try:                            # downloads only when the sources are a day old
             catalogue.update()
@@ -40,6 +41,10 @@ def _refresh_loop():
         except Exception as ex:                                   # noqa: BLE001
             _STATE["error"] = errors.describe(ex)[:300]
             print(f"skycheck: catalogue refresh failed: {_STATE['error']}", flush=True)
+        try:                            # requests read only this cache (refresh=False)
+            natsat.elements()
+        except Exception as ex:                                   # noqa: BLE001
+            print(f"skycheck: satellite refresh failed: {errors.describe(ex)}", flush=True)
         if time.time() - _STATE["neocp_asked"] < NEOCP_WANTED_S:
             try:                        # requests read only this cache (refresh=False)
                 neocp.fetch()
@@ -124,8 +129,9 @@ def field(d, obscodes):
                                    obscode=str(d.get("station") or "500").strip(),
                                    mag_limit=_float(d.get("mag_limit")),
                                    comets=d.get("comets", True) is not False,
-                                   neocp=_neocp(d), obscodes=obscodes,
-                                   refresh=False, max_days=limit)
+                                   neocp=_neocp(d),
+                                   satellites=d.get("satellites", True) is not False,
+                                   obscodes=obscodes, refresh=False, max_days=limit)
     except skycheck.TooFarFromEpoch as ex:
         return {"ok": False, "error": str(ex)}
     except (ValueError, KeyError) as ex:
@@ -158,8 +164,9 @@ def identify(d, obscodes):
                             match_arcsec=_float(d.get("match"), skycheck.MATCH_ARCSEC),
                             motion_arcsec=_float(d.get("motion"), skycheck.MOTION_ARCSEC),
                             comets=d.get("comets", True) is not False,
-                            neocp=_neocp(d), obscodes=obscodes, refresh=False,
-                            max_days=limit)
+                            neocp=_neocp(d),
+                            satellites=d.get("satellites", True) is not False,
+                            obscodes=obscodes, refresh=False, max_days=limit)
     out = []
     for tr in res:
         first = obs[tr.indices[0]]

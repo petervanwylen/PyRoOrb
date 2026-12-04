@@ -6,7 +6,8 @@ change the Python API. 0.9.1 is the first release on PyPI.
 ## 0.9.4 - 2026-12-04
 
 - The orbit uncertainty PyRoOrb reports (covariance, element sigmas, the +/- of a
-  non-gravitational coefficient, ephemeris uncertainty, exports) is computed from observation errors loosened where the data show them understated:
+  non-gravitational coefficient, ephemeris uncertainty, exports) is computed from observation
+  errors loosened where the data show them understated:
   every sigma is scaled by the fit's own rejection rate, and a comet (a comet designation, or
   an orbit with T_J < 2 or e >= 1) takes a measured photocentre term in quadrature
   (`pyroorb.delivered`). It is never smaller than the fit's own covariance; the orbit, the
@@ -31,6 +32,12 @@ change the Python API. 0.9.1 is the first release on PyPI.
   drops a whole batch on one off-grid candidate and reports the candidates it left unmeasured.
 - Ephemeris: a minimum-elongation cut; a hidden run is marked with a gap line.
 - Identification checks: a lone dropped detection is never listed as an except: line.
+- The sky check names natural satellites: the outer irregular satellites of Jupiter, Saturn,
+  Uranus and Neptune (about 390, from the MPC's Natural Satellites Ephemeris Service) are
+  checked by default in `check_field` / `identify_tracklets`, `pyroorb-skycheck` and the web
+  page (`satellites=False`, `--no-satellites` or the page's box leaves them out). The regular
+  moons are not covered. The designation converter reads and writes numbered satellites
+  (`Neptune 2` / `Neptune II` <-> `N002S`).
 - Windows: an atomic file replace onto a file another reader or writer is busy with is
   retried for up to 2 s instead of failing with PermissionError.
 

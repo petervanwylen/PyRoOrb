@@ -1,7 +1,8 @@
 """Sky check: which known objects are in a field, or which known object a tracklet is.
 
 The MPC's MPChecker answers these two questions; this is an independent implementation over the
-MPC's own published orbits (``MPCORB.DAT``, ``CometEls.txt``, the NEO Confirmation Page):
+MPC's own published orbits (``MPCORB.DAT``, ``CometEls.txt``, the outer irregular satellites
+of its Natural Satellites Ephemeris Service, the NEO Confirmation Page):
 
 * :func:`check_field` -- every catalogued object within a radius of a sky position at a time,
   as seen from an observatory: offsets, magnitude, motion;
@@ -264,6 +265,18 @@ def _neocp_catalogue(times_utc, include, refresh=True):
         return None
 
 
+def _natsat_catalogue(times_utc, include, refresh=True):
+    """The giant planets' outer irregular satellites when asked for (``include``), or None when
+    their elements cannot be had (never fetched and no network)."""
+    if not include:
+        return None
+    from pyroorb.skycheck import natsat
+    try:
+        return natsat.load(list(times_utc), refresh=refresh)
+    except Exception:                                                  # noqa: BLE001
+        return None
+
+
 def _object_dict(cat, p, kind_label, centre=None):
     k = p.row
     o = {"designation": cat.designation(k), "name": cat.display_name(k), "kind": kind_label,
@@ -284,8 +297,9 @@ def _kind_label(cat, k):
     return "comet" if cat.kind[k] == _catalogue.KIND_COMET else "asteroid"
 
 
-def _run(queries, cat, neo, comets):
-    """Predictions per query from the main catalogue and (separately) the NEOCP orbits."""
+def _run(queries, cat, neo, comets, sat=None):
+    """Predictions per query from the main catalogue and (separately) the NEOCP orbits and the
+    natural satellites."""
     kinds_ok = None if comets else (np.asarray(cat.kind) != _catalogue.KIND_COMET)
     cand = _check._quick(cat, queries, kinds_ok=kinds_ok)
     preds = _check._precise(cat, queries, cand)
@@ -297,7 +311,10 @@ def _run(queries, cat, neo, comets):
         ncand = [np.flatnonzero(np.isin(tids, np.unique(tids[c]))) for c in
                  _check._quick(neo, queries)]
         neo_preds = _check._precise(neo, queries, ncand, two_body=True)
-    return preds, neo_preds
+    sat_preds = [[] for _ in queries]
+    if sat is not None:
+        sat_preds = _check._precise(sat, queries, _check._quick(sat, queries))
+    return preds, neo_preds, sat_preds
 
 
 def _neocp_objects(neo, preds, inside, centre):
@@ -337,8 +354,8 @@ def _notes(cat, t_utc):
 
 # --------------------------------------------------------------------------- public API
 def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="500",
-                mag_limit=None, comets=True, neocp=False, obscodes=None, refresh=True,
-                max_days=None):
+                mag_limit=None, comets=True, neocp=False, satellites=True, obscodes=None,
+                refresh=True, max_days=None):
     """Every catalogued object within ``radius_arcmin`` of (ra, dec) at ``time``.
 
     Parameters
@@ -358,6 +375,10 @@ def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="
     neocp : bool
         Also check the objects on the NEO Confirmation Page (each variant orbit the MPC lists),
         for a time within the last 30 days. Default False: the published catalogue only.
+    satellites : bool
+        Also check the outer irregular satellites of Jupiter, Saturn, Uranus and Neptune
+        (the MPC's Natural Satellites Ephemeris Service lists them; no regular moon is in
+        it). Default True; skipped without comment when their elements cannot be had.
     obscodes : dict, optional
         An observatory table to use instead of the bundled MPC table.
     refresh : bool
@@ -387,11 +408,17 @@ def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="
                       radius_arcmin / 60.0, mag_limit=mag_limit)
     _check.prepare([qy], _obscodes(obscodes))
     neo = _neocp_catalogue([t], neocp, refresh)
-    preds, neo_preds = _run([qy], cat, neo, comets)
+    sat = _natsat_catalogue([t], satellites, refresh)
+    preds, neo_preds, sat_preds = _run([qy], cat, neo, comets, sat)
     rad = radius_arcmin * 60.0
     objects = []
     for p in preds[0]:
         o = _object_dict(cat, p, _kind_label(cat, p.row), (ra_d, dec_d))
+        if o["separation"] <= rad and (mag_limit is None or o["mag"] is None
+                                       or o["mag"] <= mag_limit):
+            objects.append(o)
+    for p in sat_preds[0]:
+        o = _object_dict(sat, p, "satellite", (ra_d, dec_d))
         if o["separation"] <= rad and (mag_limit is None or o["mag"] is None
                                        or o["mag"] <= mag_limit):
             objects.append(o)
@@ -400,13 +427,14 @@ def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="
         objects += _neocp_objects(neo, neo_preds[0], inside, (ra_d, dec_d))
     objects.sort(key=lambda o: o["separation"])
     return FieldCheck(t, ra_d, dec_d, radius_arcmin, str(obscode), objects,
-                      _notes(cat, t), _catalogue_info(cat, neo))
+                      _notes(cat, t), _catalogue_info(cat, neo, sat))
 
 
-def _catalogue_info(cat, neo):
+def _catalogue_info(cat, neo, sat=None):
     m = cat.meta
     return {"orbits": len(cat), "epoch_jd": m.get("main_epoch"), "built": m.get("built"),
-            "neocp_orbits": len(neo) if neo is not None else 0}
+            "neocp_orbits": len(neo) if neo is not None else 0,
+            "satellites": len(sat) if sat is not None else 0}
 
 
 def tracklets(records, max_hours=TRACKLET_HOURS):
@@ -438,8 +466,8 @@ def tracklets(records, max_hours=TRACKLET_HOURS):
 
 
 def identify(observations, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, match_arcsec=MATCH_ARCSEC,
-             motion_arcsec=MOTION_ARCSEC, comets=True, neocp=False, obscodes=None,
-             refresh=True, max_days=None):
+             motion_arcsec=MOTION_ARCSEC, comets=True, neocp=False, satellites=True,
+             obscodes=None, refresh=True, max_days=None):
     """Which catalogued object each tracklet of ``observations`` is.
 
     The observations are grouped into tracklets (:func:`tracklets`) and each tracklet is
@@ -458,7 +486,7 @@ def identify(observations, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, match_arcsec=
         What :func:`pyroorb.read_observations` returns, its records, or a file / text to read.
     radius_arcmin, match_arcsec, motion_arcsec : float
         Search radius, and the two matching tolerances.
-    comets, neocp, obscodes, refresh, max_days
+    comets, neocp, satellites, obscodes, refresh, max_days
         As for :func:`check_field`.
 
     Returns
@@ -497,8 +525,9 @@ def identify(observations, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, match_arcsec=
         return sorted(out, key=lambda tr: tr.t_first)
     _check.prepare(queries, _obscodes(obscodes))
     neo = _neocp_catalogue([q.t_utc[0] for q in queries], neocp, refresh)
-    preds, neo_preds = _run(queries, cat, neo, comets)
-    for g, qy, ps, nps in zip(groups, queries, preds, neo_preds):
+    sat = _natsat_catalogue([t for q in queries for t in q.t_utc], satellites, refresh)
+    preds, neo_preds, sat_preds = _run(queries, cat, neo, comets, sat)
+    for g, qy, ps, nps, sps in zip(groups, queries, preds, neo_preds, sat_preds):
         cands, row_of = [], {}
         for p in ps:
             c = _tracklet_candidate(cat, p, qy, _kind_label(cat, p.row), match_arcsec,
@@ -506,6 +535,10 @@ def identify(observations, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, match_arcsec=
             if c["mean_offset"] <= radius_arcmin * 60.0:
                 cands.append(c)
                 row_of[id(c)] = p.row
+        for p in sps:
+            c = _tracklet_candidate(sat, p, qy, "satellite", match_arcsec, motion_arcsec)
+            if c["mean_offset"] <= radius_arcmin * 60.0:
+                cands.append(c)
         if neo is not None:
             by_tid = {}
             for p in nps:

@@ -24,6 +24,9 @@ PAIRS = [
     ("C/2023 A3", "CK23A030"),
     ("C/2023 A3-B", "CK23A03b"),         # the fragment keeps its slot
     ("S/2021 J 7", "SK21J070"),
+    ("S/2004 S 12", "SK04S120"),
+    ("Neptune 2", "N002S"),              # a numbered natural satellite (Nereid)
+    ("Saturn 109", "S109S"),
 ]
 
 

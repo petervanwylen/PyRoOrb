@@ -34,7 +34,7 @@ from pyroorb.skycheck import conic
 
 COMETELS_URL = "https://www.minorplanetcenter.net/iau/MPCORB/CometEls.txt"
 MAX_AGE_S = 86400.0              # sources older than a day are refreshed
-KIND_ASTEROID, KIND_COMET = 0, 1
+KIND_ASTEROID, KIND_COMET, KIND_SATELLITE = 0, 1, 2
 FLOAT_COLS = ("q", "e", "i", "node", "peri", "T", "epoch", "H", "G", "U", "nopp")
 DESIG_LEN, NAME_LEN = 24, 48
 

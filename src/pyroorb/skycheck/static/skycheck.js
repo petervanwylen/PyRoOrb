@@ -113,12 +113,13 @@
     time: $("fTime").value.trim() || null, station: $("fStation").value.trim() || "500",
     radius: $("fRadius").value.trim(), mag_limit: $("fMag").value.trim(),
     comets: $("fComets").checked, neocp: $("fNeocp").checked,
+    satellites: $("fSats").checked,
   }, $("fStatus"), renderField));
 
   $("iGo").addEventListener("click", () => run("/api/skycheck/identify", {
     text: $("iText").value, radius: $("iRadius").value.trim(), match: $("iMatch").value.trim(),
     motion: $("iMotion").value.trim(), comets: $("iComets").checked,
-    neocp: $("iNeocp").checked,
+    neocp: $("iNeocp").checked, satellites: $("iSats").checked,
   }, $("iStatus"), renderIdentify));
 
   function tab(which) {

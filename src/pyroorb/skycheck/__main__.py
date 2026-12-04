@@ -34,8 +34,11 @@ def main(argv=None):
         p.add_argument("--neocp", action="store_true",
                        help="also check the NEO Confirmation Page's objects (times within "
                             "the last 30 days)")
+        p.add_argument("--no-satellites", action="store_true",
+                       help="leave the giant planets' outer irregular satellites out")
         p.add_argument("--no-refresh", action="store_true",
-                       help="no downloads: the catalogue and NEOCP orbits as last fetched")
+                       help="no downloads: the catalogue, satellite elements and NEOCP "
+                            "orbits as last fetched")
         p.add_argument("--json", action="store_true", help="JSON output")
 
     f = sub.add_parser("field", help="objects within a radius of a position at a time")
@@ -69,6 +72,7 @@ def main(argv=None):
         res = skycheck.check_field(args.ra, args.dec, args.time, radius_arcmin=args.radius,
                                    obscode=args.station, mag_limit=args.mag_limit,
                                    comets=not args.no_comets, neocp=args.neocp,
+                                   satellites=not args.no_satellites,
                                    refresh=not args.no_refresh)
         if args.json:
             print(json.dumps(_jsonable({"time_utc": res.time_utc, "ra": res.ra, "dec": res.dec,
@@ -81,7 +85,8 @@ def main(argv=None):
         return 0
     res = skycheck.identify(args.file, radius_arcmin=args.radius, match_arcsec=args.match,
                             motion_arcsec=args.motion, comets=not args.no_comets,
-                            neocp=args.neocp, refresh=not args.no_refresh)
+                            neocp=args.neocp, satellites=not args.no_satellites,
+                            refresh=not args.no_refresh)
     if args.json:
         print(json.dumps(_jsonable([tr.__dict__ for tr in res]), indent=1))
         return 0

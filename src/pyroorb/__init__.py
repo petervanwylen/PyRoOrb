@@ -1059,12 +1059,14 @@ def export(fit, format="mpcorb"):
 # several settings (the ephemeris and debias folders) are read once at import time.
 
 def check_field(ra, dec, time, *, radius_arcmin=None, obscode="500", mag_limit=None,
-                comets=True, neocp=False, obscodes=None, refresh=True, max_days=None):
+                comets=True, neocp=False, satellites=True, obscodes=None, refresh=True,
+                max_days=None):
     """The catalogued objects in a field: an MPChecker-style query.
 
-    Every asteroid and comet the MPC publishes an orbit for (and, for a recent time, every
-    object on the NEO Confirmation Page) is placed as seen from the observatory, by
-    numerical integration of the orbits near the field.
+    Every asteroid and comet the MPC publishes an orbit for, every outer irregular satellite
+    of the giant planets it lists (and, for a recent time, every object on the NEO
+    Confirmation Page) is placed as seen from the observatory, by numerical integration of
+    the orbits near the field.
 
     Parameters
     ----------
@@ -1083,6 +1085,11 @@ def check_field(ra, dec, time, *, radius_arcmin=None, obscode="500", mag_limit=N
     neocp : bool
         Also check NEO Confirmation Page objects (for a ``time`` within 30 days); default
         False, the published catalogue only.
+    satellites : bool
+        Also check the outer irregular satellites of Jupiter, Saturn, Uranus and Neptune
+        (default True), from the MPC's Natural Satellites Ephemeris Service. The regular
+        moons (the Galilean moons, Titan, Triton, ...) are not in that list and are never
+        reported.
     obscodes : dict, optional
         An observatory table to use instead of the bundled MPC table.
     refresh : bool
@@ -1108,13 +1115,14 @@ def check_field(ra, dec, time, *, radius_arcmin=None, obscode="500", mag_limit=N
     from pyroorb import skycheck as _skycheck
     opts = {} if radius_arcmin is None else {"radius_arcmin": radius_arcmin}
     return _skycheck.check_field(ra, dec, time, obscode=obscode, mag_limit=mag_limit,
-                                 comets=comets, neocp=neocp, obscodes=obscodes,
-                                 refresh=refresh, max_days=max_days, **opts)
+                                 comets=comets, neocp=neocp, satellites=satellites,
+                                 obscodes=obscodes, refresh=refresh, max_days=max_days,
+                                 **opts)
 
 
 def identify_tracklets(observations, *, radius_arcmin=None, match_arcsec=None,
-                       motion_arcsec=None, comets=True, neocp=False, obscodes=None,
-                       refresh=True, max_days=None):
+                       motion_arcsec=None, comets=True, neocp=False, satellites=True,
+                       obscodes=None, refresh=True, max_days=None):
     """Which catalogued object each tracklet of some astrometry is.
 
     The observations are grouped into tracklets -- one station, one object, a few hours: by
@@ -1136,7 +1144,7 @@ def identify_tracklets(observations, *, radius_arcmin=None, match_arcsec=None,
         How far from a tracklet a candidate may be predicted (default 15').
     match_arcsec, motion_arcsec : float, optional
         The matching tolerances (defaults 30" and 4").
-    comets, neocp, obscodes, refresh, max_days
+    comets, neocp, satellites, obscodes, refresh, max_days
         As for :func:`check_field`.
 
     Returns
@@ -1151,8 +1159,9 @@ def identify_tracklets(observations, *, radius_arcmin=None, match_arcsec=None,
     from pyroorb import skycheck as _skycheck
     opts = {k: v for k, v in (("radius_arcmin", radius_arcmin), ("match_arcsec", match_arcsec),
                               ("motion_arcsec", motion_arcsec)) if v is not None}
-    return _skycheck.identify(observations, comets=comets, neocp=neocp, obscodes=obscodes,
-                              refresh=refresh, max_days=max_days, **opts)
+    return _skycheck.identify(observations, comets=comets, neocp=neocp,
+                              satellites=satellites, obscodes=obscodes, refresh=refresh,
+                              max_days=max_days, **opts)
 
 
 def _skycheck():

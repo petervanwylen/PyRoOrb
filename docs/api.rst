@@ -93,6 +93,15 @@ An MPChecker-style check against every orbit the MPC publishes (``MPCORB.DAT``, 
 elements, the NEO Confirmation Page), downloaded and refreshed daily. Also on the command line
 as ``pyroorb-skycheck field|identify|update``, and in the web UI.
 
+Natural satellites are checked too (``satellites=True``, the default): the outer irregular
+satellites of Jupiter, Saturn, Uranus and Neptune that the MPC's Natural Satellites Ephemeris
+Service lists (about 390), reported under the designation the MPC's observation records carry
+(``Jupiter 6``, ``S/2021 J 7``) with kind ``satellite``. The regular moons -- the Galilean
+moons, Titan, Triton and the other inner moons -- and the moons of Mars and Pluto are not in
+that list and are never reported. When the elements cannot be had (no network and no earlier
+copy) a check runs without them; ``catalogue["satellites"]`` of a field check is how many were
+checked.
+
 Positions are best within a year of the catalogue's epoch, and a check's cost grows steeply
 beyond that (twenty years back, every orbit is integrated: hours). ``max_days=`` caps how far
 from the epoch a check may look: past it :func:`check_field` raises ``TooFarFromEpoch`` and
