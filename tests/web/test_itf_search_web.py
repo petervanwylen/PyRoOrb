@@ -1333,7 +1333,9 @@ def test_a_possible_stays_unsubmittable_through_a_step_until_the_set_grows(monke
     block = E._itf_pending_block(s)
     assert calls, "a grown set must be judged by the search's own gate"
     (cfg, combined, trial), kw = calls[-1]
-    assert _NEW_LINE in combined and set(kw) == {"pub_arclength_days", "pub_ids", "initial_opp_profile"}
+    # obscodes: the one-opposition chimera pass runs in the re-judge too
+    assert _NEW_LINE in combined and set(kw) == {"pub_arclength_days", "pub_ids",
+                                                 "initial_opp_profile", "obscodes"}
     assert kw["pub_ids"] == set(pend["seed_gate"]["pub_ids"])
     assert block["submittable"] is False and "still fails" in block["reason"], block
     assert "profile says no" in block["reason"]

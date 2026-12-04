@@ -48,6 +48,7 @@ re-deriving the index and retraining every ranker), and a SINGLE observation's
 averages over components and so have no currency question to answer.
 """
 
+from pyroorb.delivered import fit_covariance
 from dataclasses import dataclass
 
 import numpy as np
@@ -242,6 +243,7 @@ def refine_trial(trial):
     return trial if g is trial.fit else trial_from_fit(g)
 
 
+@fit_covariance
 def trial_from_fit(fit):
     """The :class:`TrialFit` of an already-fitted ``FittedOrbit`` -- the tail of
     :func:`fit_astrometry`, on its own so a fit that was NOT made here (the web

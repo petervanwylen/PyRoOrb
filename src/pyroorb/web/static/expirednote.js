@@ -46,7 +46,10 @@
     act.addEventListener("click", (ev) => {
       ev.stopPropagation();
       el.remove();
-      if (typeof runFit === "function") runFit();
+      // reFit (app.js): from the observations the page kept when the fit holds more than
+      // its designation (heldobs.js), else the designation fit.
+      if (typeof reFit === "function") reFit();
+      else if (typeof runFit === "function") runFit();
     });
     el.insertBefore(act, el.querySelector(".flash-x"));
     return true;

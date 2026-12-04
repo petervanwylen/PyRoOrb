@@ -121,6 +121,7 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
   assert($("ephFaint"), "faint-limit input exists");
   assert($("ephUnobs"), "suppress-unobservables checkbox exists");
+  assert($("ephElong"), "min-elongation input exists");
 
   $("desig").value = "TEST 1";
   await w.eval("runFit()");
@@ -130,7 +131,7 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   await w.eval("setCentralPane('ephem')");
   await tick();
   let u = lastEphemUrl();
-  assert(u && !/faint=/.test(u) && !/unobs=/.test(u),
+  assert(u && !/faint=/.test(u) && !/unobs=/.test(u) && !/elong=/.test(u),
          "no cuts by default -> plain ephemeris request: " + u);
 
   // ---- the modal: engine-owned faint default, site-gated checkbox -------------
@@ -138,6 +139,7 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   await tick();
   assert(!$("ephemOverlay").hidden, "options modal opens");
   assert($("ephFaint").value === "", "faint limit starts blank (= no limit)");
+  assert($("ephElong").value === "", "elongation limit starts blank (= no limit)");
   // the box quotes no default at all -- no find_orb number to go stale in the UI
   assert(!/22|find_orb/.test($("ephFaint").placeholder + $("ephFaint").title),
          "faint box carries no default reference: " + $("ephFaint").placeholder);
@@ -153,11 +155,13 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   await tick();
   assert(!$("ephUnobs").disabled, "suppression enabled for a site with a horizon");
 
-  // ---- both cuts ride out on the pane fetch -----------------------------------
+  // ---- all three cuts ride out on the pane fetch ------------------------------
   $("ephFaint").value = "21.5";
+  $("ephElong").value = "60";
   $("ephUnobs").checked = true;
   ephemResponse = { ...ephemResponse, site: "F51",
-                    rows: [EPHEM_ROW,
+                    rows: [{ ...EPHEM_ROW,
+                             hidden_before: { n: 4, why: "4 too close to the Sun" } },
                            { ...EPHEM_ROW, date_iso: "2026-01-03T00:00:00",
                              hidden_before: { n: 2, why: "2 too faint" } },
                            { ...EPHEM_ROW, date_iso: "2026-01-05T00:00:00",
@@ -168,8 +172,10 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   $("ephGo").click();
   await tick();
   u = lastEphemUrl();
-  assert(/faint=21\.5/.test(u) && /unobs=1/.test(u) && /site=F51/.test(u),
-         "cuts sent to /api/ephem: " + u);
+  assert(/faint=21\.5/.test(u) && /elong=60/.test(u) && /unobs=1/.test(u)
+         && /site=F51/.test(u), "cuts sent to /api/ephem: " + u);
+  assert(/elong≥60°/.test($("ephemRangeLabel").textContent),
+         "range label states the elongation cut: " + $("ephemRangeLabel").textContent);
   assert(/V≤21\.5/.test($("ephemRangeLabel").textContent)
          && /observable only/.test($("ephemRangeLabel").textContent),
          "range label states the active cuts: " + $("ephemRangeLabel").textContent);
@@ -179,19 +185,22 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   assert(/>alt</.test($("ephemWrap").innerHTML),
          "altitude columns appear once suppression supplies them (a kept row IS up)");
 
-  // ---- a visual break wherever a run of epochs was cut ------------------------
-  const breaks = [...$("ephemWrap").querySelectorAll("tr.eph-break")];
-  assert(breaks.length === 3, "one break per suppressed run (2 interior + 1 trailing), got "
-         + breaks.length);
-  assert(/2 hidden — 2 too faint/.test(breaks[0].textContent), breaks[0].textContent);
-  assert(/3 hidden — 3 below the horizon/.test(breaks[1].textContent), breaks[1].textContent);
-  assert(/1 hidden — 1 in daylight/.test(breaks[2].textContent), breaks[2].textContent);
-  const dataCols = $("ephemWrap").querySelector("tr[data-i]").children.length;
-  assert(Number(breaks[0].firstElementChild.getAttribute("colspan")) === dataCols,
-         "break spans the whole table width: " + dataCols);
-  const order = [...$("ephemWrap").querySelectorAll("tbody tr")]
-    .map((tr) => (tr.classList.contains("eph-break") ? "B" : "R")).join("");
-  assert(order === "RBRBRB", "breaks sit between the rows they separate: " + order);
+  // ---- the apparition-gap line wherever a run of epochs was cut ----------------
+  // no extra rows: the row BEFORE each gap carries the observations table's separator
+  // (.appbreak), a gap before the first row lines its top (.gapabove), and the hover
+  // text says what went and why.
+  const trs = [...$("ephemWrap").querySelectorAll("tbody tr")];
+  assert(trs.length === 3 && trs.every((tr) => tr.hasAttribute("data-i")),
+         "only data rows in the table: " + trs.length);
+  assert(trs[0].classList.contains("gapabove"), "gap before the first row lines its top");
+  assert(trs.map((tr) => tr.classList.contains("appbreak") ? "|" : ".").join("") === "|||",
+         "a separator under each row followed by a gap (2 interior + 1 trailing): "
+         + trs.map((tr) => tr.className).join(","));
+  assert(/above: 4 hidden — 4 too close to the Sun/.test(trs[0].title), trs[0].title);
+  assert(/below: 2 hidden — 2 too faint/.test(trs[0].title), trs[0].title);
+  assert(/below: 3 hidden — 3 below the horizon/.test(trs[1].title), trs[1].title);
+  assert(/below: 1 hidden — 1 in daylight/.test(trs[2].title), trs[2].title);
+  assert(!trs[1].classList.contains("gapabove"), "only the first row can carry gapabove");
 
   // break rows must not disturb row selection (it keys on data-i, not position)
   $("ephemWrap").querySelectorAll("tr[data-i]")[2]
@@ -224,12 +233,13 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
     .dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
   await tick();
   $("ephFaint").value = "20";
+  $("ephElong").value = "45";
   $("ephUnobs").checked = true;
   $("ephGo").click();
   await tick();
   const ex = [...seen].reverse().find((s) => s.startsWith("/api/export/ephem"));
-  assert(ex && /faint=20/.test(ex) && /unobs=1/.test(ex),
+  assert(ex && /faint=20/.test(ex) && /elong=45/.test(ex) && /unobs=1/.test(ex),
          "export request carries the same cuts: " + ex);
 
-  console.log("PASS: ephemeris faint limit + suppress-unobservables UI");
+  console.log("PASS: ephemeris faint limit + min elongation + suppress-unobservables UI");
 })();

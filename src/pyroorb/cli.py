@@ -1006,7 +1006,7 @@ def main():
     out_format = _opt(args, "--out-format")
     out_file = _opt(args, "--out-file")
     # ephemeris options: --ephem [--ephem-start ISO] [--ephem-days N] [--ephem-step D] [--site CODE]
-    #                    [--ephem-faint MAG] [--ephem-suppress]
+    #                    [--ephem-faint MAG] [--ephem-elong DEG] [--ephem-suppress]
     ephem = "--ephem" in args
     eph_start = _opt(args, "--ephem-start")
     eph_days = float(_opt(args, "--ephem-days", "30") or 30)
@@ -1026,6 +1026,12 @@ def main():
         except (TypeError, ValueError):        # bare flag -> find_orb's default limit
             eph_faint = _eph.FAINT_LIMIT_DEFAULT
             del args[i]
+    # --ephem-elong DEG: hide epochs closer to the Sun than DEG of solar elongation.
+    eph_elong = _opt(args, "--ephem-elong")
+    try:
+        eph_elong = float(eph_elong) if eph_elong is not None else None
+    except ValueError:
+        sys.exit(f"--ephem-elong needs a number of degrees, got {eph_elong!r}")
     eph_suppress = "--ephem-suppress" in args
     if eph_suppress:
         args.remove("--ephem-suppress")
@@ -1378,7 +1384,8 @@ def main():
         rows = ephemeris.compute_ephemeris(fit, obscodes, start, start + eph_days,
                                            eph_step, site=eph_site)
         rows, hidden = ephemeris.filter_rows(rows, faint_limit=eph_faint,
-                                             suppress_unobservable=eph_suppress)
+                                             suppress_unobservable=eph_suppress,
+                                             min_elong_deg=eph_elong)
         print()
         print(ephemeris.format_table(rows, site=eph_site, hidden=hidden))
 

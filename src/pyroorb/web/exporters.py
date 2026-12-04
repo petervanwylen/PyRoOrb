@@ -237,16 +237,18 @@ def pseudo_mpec(fit):
 # ephemeris (fixed-width text)
 # --------------------------------------------------------------------------
 def ephemeris_text(fit, obscodes, jd_start, jd_stop, step_days, site="500",
-                   faint_limit=None, suppress_unobservable=False):
+                   faint_limit=None, suppress_unobservable=False, min_elong_deg=None):
     """find_orb-style ephemeris table over [jd_start, jd_stop] at `step_days`,
     seen from MPC `site`. Returns a plain-text string (header + fixed-width rows).
-    `faint_limit` (V mag) and `suppress_unobservable` are find_orb's display cuts --
-    they hide epochs the site can't shoot and note the tally above the table."""
+    `faint_limit` (V mag), `min_elong_deg` (solar elongation) and `suppress_unobservable`
+    are the display cuts -- they hide epochs the site can't shoot and note the tally above
+    the table."""
     from pyroorb import ephemerides as ephemeris
     rows = ephemeris.compute_ephemeris(fit, obscodes, jd_start, jd_stop, step_days,
                                        site=site, full=bool(suppress_unobservable))
     rows, hidden = ephemeris.filter_rows(rows, faint_limit=faint_limit,
-                                         suppress_unobservable=suppress_unobservable)
+                                         suppress_unobservable=suppress_unobservable,
+                                         min_elong_deg=min_elong_deg)
     header = (f"Pseudo-MPEC ephemeris for {fit.designation}\n"
               f"force model: {fit.force_model}\n")
     return header + ephemeris.format_table(rows, site=site, hidden=hidden)

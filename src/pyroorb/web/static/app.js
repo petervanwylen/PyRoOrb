@@ -308,6 +308,16 @@ async function runFit() {
   }
 }
 
+// The re-fit every expired-session prompt offers. A fit holding observations the
+// designation cannot reproduce (a paste, added observations, an ITF linkage) is re-fitted
+// from the copy of them the page kept (static/heldobs.js) -- re-fetching the designation
+// would silently drop them. The Fit button and Enter stay on runFit(): typing a
+// designation and fitting it always means "fetch this fresh".
+function reFit() {
+  if (window.HeldObs && HeldObs.wants()) return HeldObs.refit();
+  return runFit();
+}
+
 // A live interactive session for whatever is on screen, claimed on demand.
 // Usually instant (a restore token is redeemed server-side in milliseconds).
 // For a payload served from the ephemeral disk cache there is no template to
@@ -321,7 +331,7 @@ async function ensureLive() {
     $("msg").innerHTML = `<span class="loading">${escHtml(label)} — ${escHtml(text)}</span>`;
   });
   $("msg").innerHTML = ok ? "" :
-    `<b>That fit has expired.</b> Re-run it to keep editing.`;
+    `<b>That fit has expired.</b> <a href="#" onclick="reFit();return false">Re-run it</a> to keep editing.`;
   if (!ok && typeof noteSessionExpired === "function") noteSessionExpired({ expired: true });
   return ok;
 }
@@ -434,7 +444,7 @@ async function runStep(single) {
     });
     if (!p.ok) {
       $("msg").innerHTML = `<b>${escHtml(name)} failed.</b> ${escHtml(p.error || "")}` +
-        (p.expired ? ` <a href="#" onclick="runFit();return false">re-fit</a>` : "");
+        (p.expired ? ` <a href="#" onclick="reFit();return false">re-fit</a>` : "");
       return;
     }
     $("msg").innerHTML = "";
@@ -471,7 +481,7 @@ async function runReAuto() {
     });
     if (!p.ok) {
       $("msg").innerHTML = `<b>Re-auto-solve failed.</b> ${escHtml(p.error || "")}` +
-        (p.expired ? ` <a href="#" onclick="runFit();return false">re-fit</a>` : "");
+        (p.expired ? ` <a href="#" onclick="reFit();return false">re-fit</a>` : "");
       return;
     }
     $("msg").innerHTML = "";
@@ -640,7 +650,7 @@ async function runItfSearch() {
         return;
       }
       $("msg").innerHTML = `<b>ITF search failed.</b> ${escHtml(p.error || "")}` +
-        (p.expired ? ` <a href="#" onclick="runFit();return false">re-fit</a>` : "");
+        (p.expired ? ` <a href="#" onclick="reFit();return false">re-fit</a>` : "");
       flashBanner(`ITF search failed: ${p.error || "unknown error"}`, "alert");
       return;
     }
@@ -1045,7 +1055,7 @@ async function setEpoch() {
     });
     if (!p.ok) {
       $("msg").innerHTML = `<b>Set epoch failed.</b> ${escHtml(p.error || "")}` +
-        (p.expired ? ` <a href="#" onclick="runFit();return false">re-fit</a>` : "");
+        (p.expired ? ` <a href="#" onclick="reFit();return false">re-fit</a>` : "");
       return;
     }
     $("msg").innerHTML = "";
@@ -1087,7 +1097,7 @@ async function runNongrav(model) {
     });
     if (!p.ok) {
       $("ngBody").innerHTML = `<div class="ngnote bad">${escHtml(p.error || "non-gravitational fit failed")}` +
-        (p.expired ? ` — <a href="#" onclick="runFit();return false">re-fit</a>` : "") + `</div>`;
+        (p.expired ? ` — <a href="#" onclick="reFit();return false">re-fit</a>` : "") + `</div>`;
       return;
     }
     CURRENT = p; render(p); $("workspace").hidden = false;
@@ -1158,7 +1168,7 @@ async function setAsteroids(on) {
     });
     if (!p.ok) {
       $("ngBody").innerHTML = `<div class="ngnote bad">${escHtml(p.error || "toggle failed")}` +
-        (p.expired ? ` — <a href="#" onclick="runFit();return false">re-fit</a>` : "") + `</div>`;
+        (p.expired ? ` — <a href="#" onclick="reFit();return false">re-fit</a>` : "") + `</div>`;
       return;
     }
     // The object IS one of the 16 perturbers and the server could not exclude it -> banner, gravity.
@@ -1407,7 +1417,7 @@ async function postConstraints(cons) {
     });
     if (!p.ok) {
       if (status) status.innerHTML = `<span class="bad">${escHtml(p.error || "constrained fit failed")}` +
-        (p.expired ? ` — <a href="#" onclick="runFit();return false">re-fit</a>` : "") + `</span>`;
+        (p.expired ? ` — <a href="#" onclick="reFit();return false">re-fit</a>` : "") + `</span>`;
       return;
     }
     CURRENT = p; render(p); $("workspace").hidden = false;
@@ -1571,7 +1581,7 @@ function renderStatus(p) {
 
 // Greek/short symbols so the row is compact; the full name is a hover tooltip
 // (native title appears after ~1s) instead of eating the width the ±σ needs.
-const ELEM_SYM = { asc_node: "Ω", arg_per: "ω" };
+const ELEM_SYM = { asc_node: "Ω", arg_per: "ω", Tp: "T<sub>p</sub>" };
 // Essentially-unconstrained heads-up: a short arc that fits cleanly but leaves the orbit's
 // scale almost free. p.constraint is null for a determined orbit. The text is brief and
 // generic by design (headline + one neutral sentence) -- it never ranks individual elements.
@@ -2670,9 +2680,11 @@ let centralPane = "obs";                 // "obs" | "orbarium" | "ephem" | "impa
 let ephemRows = [];                      // last fetched ephemeris rows
 let ephemSel = -1;                       // selected row index (drives the sky plot)
 let ephemDialogMode = "export";          // the shared ephem dialog: "export" tab | "pane" refresh
-// startJD null -> today. faint: V-mag cut-off (null = show every epoch); unobs: drop the
-// epochs the observatory can't shoot (find_orb's "suppress unobservables").
-const ephemParams = { startJD: null, step: 1, n: 30, site: "500", faint: null, unobs: false };
+// startJD null -> today. faint: V-mag cut-off (null = show every epoch); elong: minimum
+// solar elongation in degrees (null = none); unobs: drop the epochs the observatory can't
+// shoot (find_orb's "suppress unobservables").
+const ephemParams = { startJD: null, step: 1, n: 30, site: "500", faint: null, elong: null,
+                      unobs: false };
 let ephemHiddenNote = "";                // what the last fetch's display cuts hid, if anything
 
 const _DAYMS = 86400000, _JD_UNIX = 2440587.5;
@@ -2746,15 +2758,18 @@ function _ephemHandle() {
   return `desig=${encodeURIComponent(ds.join(","))}`;
 }
 
-// The two find_orb display cuts as query params, shared by the pane fetch and the text
-// export so both hide exactly the same epochs. Blank faint limit = no limit.
+// The display cuts as query params, shared by the pane fetch and the text export so both
+// hide exactly the same epochs. A blank faint or elongation limit = no limit.
 function _ephemFilterQS(p) {
-  return (p.faint == null ? "" : `&faint=${p.faint}`) + (p.unobs ? "&unobs=1" : "");
+  return (p.faint == null ? "" : `&faint=${p.faint}`) +
+         (p.elong == null ? "" : `&elong=${p.elong}`) + (p.unobs ? "&unobs=1" : "");
 }
 
 function updateEphemRangeLabel() {
   const p = ephemParams, jd = p.startJD == null ? _todayJD() : p.startJD;
-  const cuts = (p.faint == null ? "" : ` · V≤${p.faint}`) + (p.unobs ? " · observable only" : "");
+  const cuts = (p.faint == null ? "" : ` · V≤${p.faint}`) +
+                (p.elong == null ? "" : ` · elong≥${p.elong}°`) +
+                (p.unobs ? " · observable only" : "");
   $("ephemRangeLabel").textContent =
     `from ${_jdToISODate(jd)} · ${p.n}×${p.step}d · obs ${p.site}${cuts}`;
 }
@@ -2815,17 +2830,23 @@ function renderEphemTable() {
     <th title="1σ error-ellipse semi-minor axis (arcsec)">σb″</th>
     <th title="error-ellipse position angle (° N→E)">ePA</th>
   </tr></thead><tbody>`;
-  const nCols = 12 + (showAlt ? 2 : 0);
   // A run of epochs the display cuts removed leaves a gap in the time series; mark it
-  // with a break row (find_orb prints a row of dots) so consecutive table rows are never
-  // mistaken for consecutive epochs.
-  // (the reason wording comes from the server, so it can't drift from the text table)
-  const breakRow = (b) =>
-    `<tr class="eph-break"><td colspan="${nCols}">${b.n} hidden — ${_esc(b.why || "")}</td></tr>`;
+  // the way the observations table marks an apparition gap -- the row before the gap
+  // gets the brighter separator (.appbreak), and a gap before the first row lines the
+  // top of it (.gapabove) -- so consecutive table rows are never mistaken for
+  // consecutive epochs. What went, and why, is on the rows' hover text (the wording comes
+  // from the server, so it can't drift from the text table's dotted break lines).
+  const gapText = (b) => `${b.n} hidden — ${b.why || ""}`;
   const body = ephemRows.map((x, i) => {
     const date = (x.date_iso || "").slice(0, 16);
-    return (x.hidden_before ? breakRow(x.hidden_before) : "") +
-      `<tr data-i="${i}"${i === ephemSel ? ' class="sel"' : ""}>
+    const after = (i + 1 < ephemRows.length ? ephemRows[i + 1].hidden_before : null)
+                  || x.hidden_after;
+    const before = i === 0 ? x.hidden_before : null;
+    const cls = [i === ephemSel ? "sel" : "", after ? "appbreak" : "", before ? "gapabove" : ""]
+      .filter(Boolean).join(" ");
+    const tip = [before ? `above: ${gapText(before)}` : "", after ? `below: ${gapText(after)}` : ""]
+      .filter(Boolean).join("\n");
+    return `<tr data-i="${i}"${cls ? ` class="${cls}"` : ""}${tip ? ` title="${escAttr(tip)}"` : ""}>
       <td class="l">${date}</td>
       <td>${x.ra_hms || (x.ra_deg != null ? raHMS(x.ra_deg) : "—")}</td>
       <td>${x.dec_dms || (x.dec_deg != null ? decDMS(x.dec_deg) : "—")}</td>
@@ -2838,8 +2859,7 @@ function renderEphemTable() {
       <td>${fmt(x.motion_pa_deg, 1)}</td>
       <td>${fmt(x.unc_smaj_arcsec, 3)}</td>
       <td>${fmt(x.unc_smin_arcsec, 3)}</td>
-      <td>${fmt(x.unc_pa_deg, 0)}</td></tr>` +
-      (x.hidden_after ? breakRow(x.hidden_after) : "");
+      <td>${fmt(x.unc_pa_deg, 0)}</td></tr>`;
   }).join("");
   $("ephemWrap").innerHTML = head + body + "</tbody></table>";
   $("ephemWrap").querySelector("tbody").addEventListener("click", (e) => {
@@ -3120,7 +3140,7 @@ $("ephemParamsBtn").addEventListener("click", () => {
   openEphemDialog();
 });
 
-// ---- ephemeris display cuts (faint limit / suppress unobservables) -------
+// ---- ephemeris display cuts (faint limit / min elongation / suppress unobservables)
 // The faint box carries NO default: empty means "no limit", which is what the pane
 // starts on. (find_orb's own 22.0 lives in ephemeris.FAINT_LIMIT_DEFAULT and is what a
 // bare CLI --ephem-faint takes; the UI deliberately doesn't quote or preset it, so
@@ -3149,6 +3169,7 @@ $("ephSite").addEventListener("change", syncEphemUnobs);
 // Fill the shared dialog's cut controls from the pane's current settings and open it.
 function openEphemDialog() {
   $("ephFaint").value = ephemParams.faint == null ? "" : ephemParams.faint;
+  $("ephElong").value = ephemParams.elong == null ? "" : ephemParams.elong;
   $("ephUnobs").checked = !!ephemParams.unobs;
   syncEphemUnobs();
   _setHidden($("ephemOverlay"), true);
@@ -3441,16 +3462,18 @@ $("ephGo").addEventListener("click", () => {
   const startJD = dateStr ? (dms / 86400000 + 2440587.5) : null;
   const faintRaw = ($("ephFaint").value || "").trim();       // blank -> no faint limit
   const faint = faintRaw === "" || isNaN(parseFloat(faintRaw)) ? null : parseFloat(faintRaw);
+  const elongRaw = ($("ephElong").value || "").trim();       // blank -> no elongation limit
+  const elong = elongRaw === "" || isNaN(parseFloat(elongRaw)) ? null : parseFloat(elongRaw);
   const unobs = $("ephUnobs").checked && !$("ephUnobs").disabled;
   _setHidden($("ephemOverlay"), false);
   if (ephemDialogMode === "pane") {          // refresh the in-pane View Ephemeris table
     ephemParams.step = step; ephemParams.n = n; ephemParams.site = site; ephemParams.startJD = startJD;
-    ephemParams.faint = faint; ephemParams.unobs = unobs;
+    ephemParams.faint = faint; ephemParams.elong = elong; ephemParams.unobs = unobs;
     loadEphem();
     return;
   }
   let extra = `&step=${step}&n=${n}&site=${encodeURIComponent(site)}`;   // export to a copy/paste box
-  extra += _ephemFilterQS({ faint, unobs });
+  extra += _ephemFilterQS({ faint, elong, unobs });
   if (startJD != null) extra += `&start=${startJD}`;
   const u = exportUrl("ephem", extra);
   if (u) openExportText("Ephemeris", u);

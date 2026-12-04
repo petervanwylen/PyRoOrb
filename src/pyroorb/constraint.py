@@ -70,6 +70,7 @@ carrying it travels further than any banner attached to it. The one product that
 the ephemeris, which is a sky prediction rather than an orbit and is what a short-arc object is
 actually wanted for.
 """
+from pyroorb.delivered import fit_covariance
 import math
 
 import numpy as np
@@ -126,6 +127,7 @@ def _finite(x):
     return x if math.isfinite(x) else None
 
 
+@fit_covariance
 def assess(fit, n_mc=300, rng_seed=0):
     """Describe an essentially-unconstrained orbit, or return None if well determined.
 
@@ -471,6 +473,7 @@ def _safe_U(fit):
 FAMILY_N = 12          # orbits drawn faintly when the arc does not determine one
 
 
+@fit_covariance
 def orbit_family(fit, n=FAMILY_N, rng_seed=0):
     """Up to `n` heliocentric states the astrometry ADMITS, for the 3D views to draw as faint
     lines where no single orbit is shown (a blank scene reads as a bug, and

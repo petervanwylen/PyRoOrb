@@ -15,6 +15,7 @@ may change in any release. The station table is implicit: every call uses the MP
 ships with PyRoOrb (refreshed when an observation names a station it lacks); ``obscodes=``
 overrides it. Units, frames and time scales are stated once, in ``docs/conventions.rst``.
 """
+from pyroorb.delivered import fit_covariance
 import os as _os
 import warnings as _warnings
 
@@ -241,6 +242,7 @@ _NONGRAV = {"auto": None, "none": False}
 _FORCED_NONGRAV = ("comet1", "comet2", "comet3", "yarkovsky", "srp", "srp2", "srp3")
 
 
+@fit_covariance
 def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
               center=None, detect_satellite=True, mpc_seed=False, perturbers="auto"):
     """Fit an orbit to observations.
@@ -383,6 +385,7 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
     return fit
 
 
+@fit_covariance
 def refit(fit, include=None, *, nongrav=None, radar=None, obscodes=None, perturbers=None):
     """The same orbit solved again on exactly the observations you choose, with no rejection.
 
@@ -495,7 +498,10 @@ def refit(fit, include=None, *, nongrav=None, radar=None, obscodes=None, perturb
         _warnings.warn("refit is optical only: pass radar=observations.meta['radar'] to keep "
                        "the radar measurements the original fit used", UserWarning,
                        stacklevel=2)
-    return out
+    # the delivered uncertainty keeps the automatic fit's rejection rate: what `include` leaves
+    # out was chosen, not rejected
+    from pyroorb import delivered as _delivered
+    return _delivered.keep_rejection_counts(out, fit)
 
 
 # Not `digest2`: that name is the vendored subpackage (pyroorb/digest2/), and importing it

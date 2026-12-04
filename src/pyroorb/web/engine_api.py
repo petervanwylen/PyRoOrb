@@ -37,6 +37,7 @@ from pyroorb import datadirs  # noqa: E402  (where download caches live)
 import pyroorb.fit_object as fo  # noqa: E402
 from pyroorb import arc_extend  # noqa: E402  (teaching-mode snapshot flag lives here)
 from pyroorb import ident_check  # noqa: E402  (systematic-misfit flag for the O-C pane)
+from pyroorb import delivered  # noqa: E402  (a re-solve keeps the automatic fit's rejection rate)
 from pyroorb import constraint  # noqa: E402  (essentially-unconstrained-orbit heads-up banner)
 from pyroorb import obs80  # noqa: E402  (synthesize MPC 80-col lines for the astrometry view)
 from pyroorb import presentation  # noqa: E402  (element table + scalar coercion shared with the CLI)
@@ -73,7 +74,14 @@ def _obsnames():
     return _OBSNAMES
 
 
-def _mp_names(designations):
+# _mp_names: the whole wait for the MPC number/name label, and how many lookups at once.
+MP_NAMES_BUDGET_SEC = 3.0
+MP_NAMES_WORKERS = 4
+# The designation a paste with no designation column is fitted under (web/loader.py).
+PASTE_PLACEHOLDER = "pasted object"
+
+
+def _mp_names(designations, budget=None):
     """Resolve the fitted designations to their MP number + name for the object label.
 
     The status strip shows a working designation (e.g. '1927 EC'); this looks up the
@@ -89,17 +97,45 @@ def _mp_names(designations):
     body's full alias set, so the remaining aliases are skipped rather than re-fetched.
     A genuinely distinct linked body still gets its own entry. Best-effort and
     display-only: any lookup that fails (unnumbered NEOCP object, network hiccup) is
-    simply omitted, and the caller falls back to the raw designation."""
+    simply omitted, and the caller falls back to the raw designation.
+
+    It must never hold the fit up.  Each MPC lookup now takes ~5-7 s (11-30), and it ran
+    after the fit, one designation at a time: an ITF-to-ITF link of 5 tracklets spent 29 s
+    asking about 5 trksubs MPC cannot know, after a 0.14 s fit.  So a trksub / temporary
+    id (``obs_sources.routes_as_temporary``, the one rule for that) and the paste
+    placeholder are never asked, and the rest are asked in parallel under one
+    ``budget``-second wait; a lookup still running then is left to finish in the
+    background (it fills the cache for the next fit) and its body is omitted here.  The
+    designation's own lookup is usually cached already: the fast path's
+    ``fetch_mpc_seed`` reads the same ``mpcorb_<stem>.json``."""
+    from concurrent.futures import ThreadPoolExecutor, wait
     from pyroorb.mpc_orbit import fetch_designation_info
-    out, seen, keys = [], set(), set()
+
+    asks = []
     for d in designations:
-        if d in seen:
-            continue                            # covered by an already-resolved body
+        if (d and d not in asks and d != PASTE_PLACEHOLDER
+                and not obs_sources.routes_as_temporary(d)):
+            asks.append(d)
+    if not asks:
+        return []
+
+    def one(d):
         try:
             cache = os.path.join(datadirs.cache_dir(), "mpcorb_%s.json" % obs80.cache_stem(d))
-            info = fetch_designation_info(d, cache=cache)
+            return fetch_designation_info(d, cache=cache)
         except Exception:
-            info = None
+            return None
+
+    pool = ThreadPoolExecutor(max_workers=min(MP_NAMES_WORKERS, len(asks)))
+    futs = {d: pool.submit(one, d) for d in asks}
+    wait(futs.values(), timeout=MP_NAMES_BUDGET_SEC if budget is None else budget)
+    pool.shutdown(wait=False)                   # stragglers finish (and cache) on their own
+    out, seen, keys = [], set(), set()
+    for d in asks:
+        if d in seen:
+            continue                            # covered by an already-resolved body
+        f = futs[d]
+        info = f.result() if f.done() else None
         if not info:
             continue
         seen |= info.get("aliases") or set()
@@ -458,6 +494,61 @@ def perturbers_all_count():
     return 16 + len(a) if a else 0
 
 
+# Multi-opposition orbits are SHOWN at an epoch of today (0h TDB of the current date), as
+# catalogue orbits are: their fit epoch sits inside the observed arc, which for a long arc can be
+# decades back, so its osculating elements -- and the perihelion time, the passage nearest the
+# epoch -- describe the orbit as it was then. A single opposition keeps its in-arc epoch: there
+# the elements are best determined, and the perihelion nearest the observations has the smallest
+# uncertainty. Display and exports only; the fit, its residuals and every re-solve keep the fit's
+# own epoch. Not applied to a non-gravitational orbit (re-anchoring one is a refit), a
+# planetocentric orbit, an undetermined one, or an epoch the user set.
+DISPLAY_EPOCH_MIN_OPP = 2
+# Re-anchoring rebuilds these at the new epoch; every other attribute a pipeline stage attached
+# to the fit after it was built (radar rows, the perturber screen, the unbound check, ...) is the
+# same trajectory's and is carried onto the display copy.
+_EPOCH_BOUND_ATTRS = frozenset({"_state", "epoch_tdb", "_elem", "_state_cov_fit",
+                                "_elem_cov_fit", "_delivered_cache", "_res", "_ctx",
+                                "_rational_sigmas", "_jackknife_sigmas"})
+
+
+def display_epoch_jd(now=None):
+    """0h of the current date as a JD (TDB; the 69 s TDB-UTC offset is immaterial here).
+    `now` is a Unix time, for tests."""
+    jd = (time.time() if now is None else float(now)) / 86400.0 + 2440587.5
+    return math.floor(jd - 0.5) + 0.5
+
+
+def display_fit(fit, now=None):
+    """`fit` as the elements panel and the orbit exports show it: re-anchored to today's epoch
+    when it spans 2+ oppositions (see DISPLAY_EPOCH_MIN_OPP), else `fit` itself. Never raises;
+    any failure shows the fit at its own epoch. Cached on the fit per display epoch."""
+    try:
+        if (getattr(fit, "nongrav_model", None) not in (None, "none")
+                or getattr(fit, "center", None)
+                or (getattr(fit, "_ctx", None) or {}).get("epoch_chosen")
+                or fit.n_oppositions() < DISPLAY_EPOCH_MIN_OPP):
+            return fit
+        jd = display_epoch_jd(now)
+        if abs(float(fit.epoch_tdb) - jd) < 0.5:
+            return fit
+        cached = getattr(fit, "_display_fit", None)
+        if cached is not None and cached[0] == jd:
+            return cached[1]
+        if constraint.assess(getattr(fit, "optin_source", None) or fit):
+            return fit                               # undetermined: ranges, not a nominal
+        disp = fo.reanchor_fit_to_epoch(fit, jd)
+        new = vars(disp)
+        for k, v in vars(fit).items():
+            if k in _EPOCH_BOUND_ATTRS or k == "_display_fit" or v is None:
+                continue
+            if new.get(k) is None:
+                setattr(disp, k, v)
+        fit._display_fit = (jd, disp)
+        return disp
+    except Exception:
+        return fit
+
+
 def serialise_fit(fit):
     """Turn a FittedOrbit into the single dict the browser consumes."""
     # The honest profile-likelihood nongrav sigma re-fits the orbit at many trial values -- seconds of
@@ -470,8 +561,12 @@ def serialise_fit(fit):
         fit._nongrav_profile = False
         fit._rational_sigmas = None
     d = fit.as_dict()
+    # The epoch-dependent part of the page -- elements, epoch, class/MOID/Tisserand/U, the 3D
+    # orbit -- reads the display copy (display_fit); residuals and verdicts read the fit.
+    disp = display_fit(fit)
+    de = d if disp is fit else disp.as_dict()
 
-    elements = presentation.element_rows(d)
+    elements = presentation.element_rows(de)
     planetocentric = _planetocentric_block(fit)
 
     # Per-obs residuals, enriched with the sky position + magnitude the engine
@@ -545,13 +640,13 @@ def serialise_fit(fit):
     # edits both: an orbit that is not shown does not get to be shown as a class, a MOID or
     # an ellipse either.
     physical = {
-        "class": d["class"], "pha": d["pha"],
-        "moid_earth_au": _safe(d["moid_earth_au"]),
-        "tisserand_jupiter": _safe(d["tisserand_jupiter"]),
-        "U": _safe(d["U"]), "H": _safe(H), "H_sigma": _safe(sH),
+        "class": de["class"], "pha": de["pha"],
+        "moid_earth_au": _safe(de["moid_earth_au"]),
+        "tisserand_jupiter": _safe(de["tisserand_jupiter"]),
+        "U": _safe(de["U"]), "H": _safe(H), "H_sigma": _safe(sH),
         "G": _safe(d["G"]), "n_mags": d["n_mags"], "frame": d["frame"],
     }
-    orbit3d = _orbit_path(d)
+    orbit3d = _orbit_path(de)
 
     # A non-physical solution (undefined elements, or a and e on opposite sides of e = 1) means
     # the fit didn't converge -- still show the residuals + trace, but warn that the orbit is
@@ -715,7 +810,7 @@ def serialise_fit(fit):
             "arc_days": _safe(d["arc_days"]), "obs_codes": d["obs_codes"],
             "systematic": systematic,
         },
-        "epoch": {"jd": _safe(d["epoch"]), "iso": d["epoch_iso"]},
+        "epoch": {"jd": _safe(de["epoch"]), "iso": de["epoch_iso"]},
         # Non-gravitational solution: the model name + fitted A1/A2/A3 (au/day^2) and
         # their 1-sigma, or model=None for a pure-gravity fit. Drives the nongrav panel.
         "nongrav": {
@@ -1178,6 +1273,7 @@ def _apply_interactive(s, sid, mask_list, single=False):
             fit2 = fo._build_orbit(ctx, state, mask, result, s["history"])
     except Exception as ex:
         return {"ok": False, "error": f"fit step failed: {errors.describe(ex)}"}
+    delivered.keep_rejection_counts(fit2, base)   # the client's mask is a choice, not rejections
     s["fit"] = fit2                               # remember the displayed orbit (for set_epoch)
     if s.get("itf_pending"):
         # The user has RE-SOLVED the pending find (a Full step, a Multi-step, a
@@ -1245,14 +1341,14 @@ def site_has_horizon(site):
 
 
 def ephemeris_rows(fit, jd_start, step_days, n, site="500", faint_limit=None,
-                   suppress_unobservable=False):
+                   suppress_unobservable=False, min_elong_deg=None):
     """Structured ephemeris for the View-Ephemeris pane: ``n`` rows from ``jd_start``
     (UTC JD) at ``step_days``, seen from MPC observatory ``site``. Wraps
     ``ephemeris.compute_ephemeris`` and returns the JSON-ready columns (sky position,
     geometry, photometry, motion, and the J*Cov*J^T sky-plane uncertainty ellipse).
 
-    ``faint_limit`` (V mag) and ``suppress_unobservable`` are find_orb's two display
-    cuts: epochs the site can't reach are dropped from ``rows`` and tallied in
+    ``faint_limit`` (V mag), ``min_elong_deg`` (solar elongation) and
+    ``suppress_unobservable`` are the display cuts: epochs the site can't reach are dropped from ``rows`` and tallied in
     ``hidden`` -- the step grid is unchanged, so the table simply comes back shorter.
     Suppression needs the topocentric alt/az columns, so it turns on the (slower)
     astropy observer pass; without it the cheap ``full=False`` path is kept."""
@@ -1263,7 +1359,8 @@ def ephemeris_rows(fit, jd_start, step_days, n, site="500", faint_limit=None,
     raw = ephemeris.compute_ephemeris(fit, _obscodes(), jd_start, jd_stop, step,
                                       site=site, full=bool(suppress_unobservable))
     raw, hidden = ephemeris.filter_rows(raw, faint_limit=faint_limit,
-                                        suppress_unobservable=suppress_unobservable)
+                                        suppress_unobservable=suppress_unobservable,
+                                        min_elong_deg=min_elong_deg)
     keep = ("jd_utc", "date_iso", "ra_deg", "dec_deg", "ra_hms", "dec_dms",
             "delta_au", "r_au", "elong_deg", "phase_deg", "v_mag",
             "motion_arcsec_min", "motion_pa_deg",
@@ -1284,6 +1381,7 @@ def ephemeris_rows(fit, jd_start, step_days, n, site="500", faint_limit=None,
             "hidden": hidden, "hidden_note": ephemeris.hidden_note(hidden),
             "site_has_horizon": site_has_horizon(site),
             "faint_limit": (None if faint_limit is None else float(faint_limit)),
+            "min_elong_deg": (None if min_elong_deg is None else float(min_elong_deg)),
             "suppress_unobservable": bool(suppress_unobservable)}
 
 
@@ -1340,8 +1438,8 @@ def reauto_solve(session=None, fit_key=None):
         return {"ok": False, "error": err, "expired": True}
     present = sorted({o.get("designation") for o in obs if o.get("designation")})
     meta = {
-        "designation": present[0] if present else "pasted object",
-        "designations": present or ["pasted object"],
+        "designation": present[0] if present else PASTE_PLACEHOLDER,
+        "designations": present or [PASTE_PLACEHOLDER],
         "combined": len(present) > 1,
         "other_designations": present[1:],
     }
@@ -2031,7 +2129,8 @@ def _pending_verdict(s, pend, fit, live, doc):
             ItfConfig(), "\n".join(live) + "\n", trial,
             pub_arclength_days=float(gate.get("pub_arclength_days") or 0.0),
             pub_ids=set(gate.get("pub_ids") or ()),
-            initial_opp_profile=gate.get("initial_opp_profile") or OppProfile(1, 0))
+            initial_opp_profile=gate.get("initial_opp_profile") or OppProfile(1, 0),
+            obscodes=_obscodes())
     except Exception as ex:                       # an unjudgeable set is not a submittable one
         ok, why = False, f"could not be judged ({errors.describe(ex)})"
     if ok:
@@ -3514,6 +3613,7 @@ def set_asteroids(sid, on, mask_list=None):
             base.extra_perturbers = detail
     except Exception as ex:
         return {"ok": False, "error": f"asteroid toggle failed: {errors.describe(ex)}"}
+    delivered.keep_rejection_counts(base, s["grav_fit"])
     s["grav_fit"] = base                     # the new force-model baseline
     s["ctx"] = base._ctx
     s["state"] = np.asarray(base._res.x, dtype=float)
@@ -3574,11 +3674,13 @@ def set_epoch(sid, epoch, mask_list=None):
     except Exception as ex:
         return {"ok": False, "error": f"set-epoch failed: {errors.describe(ex)}"}
     # Re-anchor the live session state so a Full step (and model switches) run from here.
+    delivered.keep_rejection_counts(grav2, s["grav_fit"])
     s["grav_fit"] = grav2
     s["ctx"] = grav2._ctx
     s["state"] = np.asarray(grav2._res.x, dtype=float)
     s["history"] = grav2.history
     s["epoch_tdb"] = float(new_jd)
+    grav2._ctx["epoch_chosen"] = True             # shown at this epoch (display_fit), not today's
     model = s.get("model")
     if model:                                      # re-derive the active out-gassing at the new
         try:                                       # epoch (reseeds from the re-anchored gravity
@@ -3592,7 +3694,7 @@ def set_epoch(sid, epoch, mask_list=None):
                                           f"{errors.describe(ex)}"}
     else:
         fit2 = grav2
-    s["fit"] = fit2
+    s["fit"] = delivered.keep_rejection_counts(fit2, grav2)
     payload = serialise_fit(fit2)
     payload["session"] = sid
     payload["meta"] = {"interactive": True, "set_epoch": True}

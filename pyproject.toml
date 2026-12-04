@@ -120,7 +120,8 @@ where = ["src"]
 # mislinkage model. Large reference tables (DE440, debias) are downloads, never packaged.
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.csv", "*.htm", "*.md", "static/**/*", "package_data/*",
-       "data/*", "training_data/*.json", "model/*"]
+       "data/*", "training_data/*.json", "model/*",
+       "pretrained_models/*/*", "pretrained_models/*/obsmodel/*"]
 
 # digest2's parsed-model cache (*.npz) is regenerated on first load; never packaged.
 [tool.setuptools.exclude-package-data]

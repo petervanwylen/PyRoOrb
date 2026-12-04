@@ -22,6 +22,7 @@ This module builds the variant tracks + their thin corridor windows; the scan /
 early-exit loop lives in :mod:`pyroorb.itf.search`.
 """
 
+from pyroorb.delivered import fit_covariance
 import math
 from datetime import datetime, timezone
 
@@ -53,6 +54,7 @@ def _era_grid(cfg, fit, jd_start=None, jd_stop=None):
     return np.arange(jd_start, jd_stop + 1e-9, cfg.ephem_step_days)
 
 
+@fit_covariance
 def variant_states(fit, cfg):
     """LOV variant orbit states for a weak seed, ordered CENTRAL-OUT (most
     probable first, so the scan's early exit hits the likeliest variants

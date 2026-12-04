@@ -51,6 +51,7 @@ _CENTURY = "IJK"                              # 1800s / 1900s / 2000s
 # the same way.  Confirmed over all 1548555 MPCORB entries: zero 'I' and zero 'Z'
 # in the half-month slot, packed and readable alike.
 _PROV_RE = re.compile(r"^(\d{4}) ([A-HJ-Ya-hj-y])([A-HJ-Za-hj-z])(\d*)$")  # year H1 H2 num
+_OLD_STYLE_RE = re.compile(r"^A[89]\d\d [A-Za-z]{2}\d*$")                       # 'A910 TF' = 1910 TF
 _COMET_PROV_RE = re.compile(r"^(\d{4}) ([A-HJ-Ya-hj-y])(\d+)$")             # year H num (comet form)
 _SURVEY_PACKED_RE = re.compile(r"^(PLS|T[123]S)\d{4}$")                    # '2040 P-L' / 'T-1'
 
@@ -89,6 +90,11 @@ def pack(desig):
         return "PLS" + s[:4]
     if s[-3:] in ("T-1", "T-2", "T-3"):
         return "T" + s[-1] + "S" + s[:4]
+    # The MPC spells a pre-1925 provisional with 'A' for the leading '1' ('A910 TF' is
+    # 1910 TF) and packs it as the plain year ('J10T00F'). Unread, it reached an OBS80
+    # line unpacked, where columns 6-12 then looked like a trksub beside the number.
+    if _OLD_STYLE_RE.match(s):
+        s = "1" + s[1:]
     m = _PROV_RE.match(s)
     if not m:
         return None
@@ -190,6 +196,137 @@ def unpack_comet(core):
     if not num:
         return None
     return "%d %s%d" % (year, p[3], num)
+
+
+# ------------------------------------------------------------- every form, both directions
+# THE central converter (2026-11-28): pack_any / unpack_any take EVERY designation form the
+# project meets -- numbers (incl. '~'), asteroid provisionals (incl. '_'), surveys, comets
+# (numbered, comet-form provisional, asteroid-form provisional, fragments) and natural-
+# satellite provisionals -- and is_packed says whether a string is EXACTLY a packing.  Both
+# directions used to live apart (pack in obs80.pack_designation, unpack in
+# obs_sources.ensure_unpacked, each with its own comet-letter list); those are now thin
+# wrappers that keep their old "unrecognised -> returned unchanged" fallback.  New code
+# should call these and never test designation characters itself (the idqueue's own
+# character list refused '~031b' = 631631).
+
+#: Comet / interstellar type letters (MPC): C long-period, P periodic, D defunct,
+#: X uncertain orbit, A reclassified asteroidal, I interstellar.  'S' (natural satellite)
+#: shares the packed shape but is not a comet; callers that need it add it.
+COMET_TYPES = "CPDXAI"
+_B62_HIGH = _B62[10:]          # base-62 high digit of a packed number: any letter
+
+
+def looks_packed(s):
+    """True when ``s`` has the SHAPE of a packed asteroid designation, so handing it
+    to :func:`unpack` is safe.  A shape test, NOT a validity test (``unpack`` still
+    decides).  The point is the converse: an ALREADY unpacked token, or a survey/NEOCP
+    temporary id, must never reach the lenient digit branch of ``unpack`` (unguarded,
+    the comet fragment 'A3' read as '103').  Qualifying shapes:
+
+      * a PROVISIONAL packing -- 7 chars opening with a century letter or '_';
+      * a permanent NUMBER packing -- 5 chars: all digits ('00433'), a base-62 high
+        digit + 4 digits ('A0000'), or '~' + 4 base-62 digits ('~0000');
+      * a SURVEY packing ('PLS2040', 'T1S3138');
+      * a zero-padded / bare catalogue number of 5-8 digits ('00134340', '134340').
+
+    A packed designation never contains a space."""
+    if not s or " " in s:
+        return False
+    if len(s) == 7 and s[0] in "IJK_":
+        return True
+    if len(s) == 5 and (s.isdigit() or s[0] == "~"
+                        or (s[0] in _B62_HIGH and s[1:].isdigit())):
+        return True
+    if _SURVEY_PACKED_RE.match(s):
+        return True
+    return 5 <= len(s) <= 8 and s.isdigit()
+
+
+def pack_any(desig):
+    """The MPC packed form of ``desig`` in ANY readable form (or already packed), else
+    None.  Asteroids via :func:`pack`; comets the MPC way:
+
+      * numbered periodic comet, optional fragment -- '73P' -> '0073P', '73P-C' -> '0073Pc';
+      * comet-form provisional -- 'C/2023 A3' -> 'CK23A030' (type letter + core), a
+        fragment in the core's last slot: 'C/2023 A3-B' -> 'CK23A03b';
+      * asteroid-form provisional later flagged cometary -- 'P/2023 JN16' -> the bare
+        'K23J16N' the MPC files (the type travels separately; a fragment has no slot);
+      * natural-satellite provisional -- 'S/2021 J 7' -> 'SK21J070' (packed like a
+        comet core, the planet letter in the half-month slot; find_orb xdesig.txt)."""
+    s = str(desig or "").strip()
+    if not s:
+        return None
+    native = pack(s)                     # plain number / asteroid provisional / survey
+    if native is not None:
+        return native
+    if looks_packed(s) and unpack(s) is not None:
+        return s                         # already packed (asteroid)
+    if unpack_any(s) is not None and pack_any(unpack_any(s)) == s:
+        return s                         # already packed (comet / satellite)
+    m = re.fullmatch(r"(\d+)([%s])(?:-([A-Za-z]+))?" % COMET_TYPES, s)
+    if m:
+        num, typ, frag = m.groups()
+        return "%04d%s" % (int(num), typ) + (frag.lower() if frag else "")
+    m = re.fullmatch(r"([%s])/(.+)" % COMET_TYPES, s)
+    if m:
+        typ, core = m.groups()
+        core, _, frag = core.partition("-")
+        core, frag = core.strip(), frag.strip()
+        toks = core.split()
+        comet_form = (len(toks) == 2 and len(toks[1]) >= 2
+                      and toks[1][0].isalpha() and toks[1][1].isdigit())
+        if not comet_form:
+            return pack(core)
+        packed = pack_comet(core)
+        if packed is None:
+            return None
+        if frag:
+            if not (len(frag) == 1 and frag.isalpha()):
+                return None
+            packed = packed[:6] + frag.lower()
+        return typ + packed
+    m = re.fullmatch(r"S/(\d{4}) ([JSUN]) ?(\d+)", s, re.IGNORECASE)
+    if m:
+        packed = pack_comet("%s %s%s" % (m.group(1), m.group(2).upper(), m.group(3)))
+        return "S" + packed if packed is not None else None
+    return None
+
+
+def unpack_any(packed):
+    """The readable designation of a packed one in ANY form (the inverse of
+    :func:`pack_any`), else None -- including for a token that is already readable."""
+    s = str(packed or "").strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"([%s])([IJK]\d\d[A-Z][0-9A-Za-z]\d[0-9a-z])" % COMET_TYPES, s)
+    if m:
+        core = unpack_comet(m.group(2)) or unpack(m.group(2))
+        if core:
+            frag = m.group(2)[6]
+            return f"{m.group(1)}/{core}" + (f"-{frag.upper()}" if frag.islower() else "")
+    m = re.fullmatch(r"S([IJK]\d\d[JSUN][0-9A-Za-z]\d0)", s)
+    if m:
+        core = unpack_comet(m.group(1))
+        if core:
+            year, rest = core.split()
+            return f"S/{year} {rest[0]} {rest[1:]}"
+    m = re.fullmatch(r"(\d{4})([%s])([a-z]{0,2})" % COMET_TYPES, s)
+    if m and int(m.group(1)):
+        return f"{int(m.group(1))}{m.group(2)}" + (f"-{m.group(3).upper()}" if m.group(3) else "")
+    if not looks_packed(s):
+        return None
+    try:
+        return unpack(s)
+    except Exception:                    # noqa: BLE001 -- malformed lookalike
+        return None
+
+
+def is_packed(s):
+    """True when ``s`` is EXACTLY an MPC packing of some designation -- ``pack_any`` of
+    its unpacking gives it back.  '433' and '134340' are not ('00433', 'D4340' are)."""
+    s = str(s or "")
+    u = unpack_any(s)
+    return u is not None and pack_any(u) == s
 
 
 # --------------------------------------------------------------------------- validation

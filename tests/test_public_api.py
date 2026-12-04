@@ -192,7 +192,9 @@ def test_a_forced_model_is_the_notebooks_pipeline(monkeypatch):
 def test_refit_holds_the_observation_set_and_swaps_the_model(monkeypatch):
     """refit = the web page's include/exclude re-solve: the caller's set exactly (no
     rejection), the fit's own force model, gravity really gravity, a model the fit carries
-    seeded from its coefficients, and no silent loss of radar."""
+    seeded from its coefficients, no silent loss of radar, and the fit's own rejection counts
+    (what the caller leaves out is chosen, not rejected)."""
+    import types
     import numpy as np
     from pyroorb import fit_object, products
     seen = []
@@ -205,20 +207,28 @@ def test_refit_holds_the_observation_set_and_swaps_the_model(monkeypatch):
         nongrav_params = {"A1": 1e-9}
         radar = {"applied": True}
 
+        def n_total_observations(self):
+            return 5
+
+        def n_observations(self):
+            return 4
+
     monkeypatch.setattr(products, "fit_asteroids", lambda f: True)
     monkeypatch.setattr(fit_object, "refit_force_model",
                         lambda f, ast, mask, seed, drop_nongrav: seen.append(
-                            ("grav", ast, mask.tolist(), len(seed), drop_nongrav)) or "g")
+                            ("grav", ast, mask.tolist(), len(seed), drop_nongrav)) or types.SimpleNamespace(tag="g"))
     monkeypatch.setattr(fit_object, "refine_nongrav",
                         lambda f, model, mask, revert_if_worse, seed_state, asteroids: seen.append(
                             ("ng", model, mask.tolist(), revert_if_worse, seed_state is not None,
-                             asteroids)) or "n")
+                             asteroids)) or types.SimpleNamespace(tag="n"))
     fit = _Fit()
     with pytest.warns(UserWarning, match="optical only"):
-        assert pyroorb.refit(fit) == "n"                     # its own model, its own set
+        out = pyroorb.refit(fit)
+    assert out.tag == "n" and out.rejection_counts == (5, 1)  # its own model, set and rate
     assert seen[-1] == ("ng", "srp", [True] * 4 + [False], False, True, True)
     with pytest.warns(UserWarning):
-        pyroorb.refit(fit, [True, False, True, True, True], nongrav="none")
+        out = pyroorb.refit(fit, [True, False, True, True, True], nongrav="none")
+    assert out.rejection_counts == (5, 1)                    # obs 2 left out by choice
     assert seen[-1] == ("grav", True, [True, False, True, True, True], 6, True)
     fit.nongrav_model, fit.radar = None, None
     pyroorb.refit(fit, nongrav="comet2")                     # gravity fit: the profile seed

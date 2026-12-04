@@ -17,6 +17,7 @@ Three families, kept apart so the model can be ablated by family:
   the empirical chance of a spurious match the arc structure allows.
 """
 from __future__ import annotations
+from pyroorb.delivered import fit_covariance
 
 import math
 
@@ -201,6 +202,7 @@ def engine_obs(recs, oc, label="HYP"):
     return obs
 
 
+@fit_covariance
 def fit_features(recs, tracklets, nights, j_gap, pool_index, oc):
     """Joint fit + leave-out features.  Never raises: failures are features."""
     import pyroorb.fit_object as fo
@@ -312,6 +314,7 @@ def isolated_tracklet_features(tracklets, audit_trk):
     return f
 
 
+@fit_covariance
 def chain_features(obs, nights, oc, fit):
     """Chained reasoning as features.
 
@@ -415,6 +418,7 @@ def chain_features(obs, nights, oc, fit):
     return f
 
 
+@fit_covariance
 def leaveout_features(obs, nights, j_gap, pool_index, oc, fit):
     """Leave out the MINORITY side of the largest gap, refit, and measure how
     big the prediction region is where the left-out night(s) sit -- and how

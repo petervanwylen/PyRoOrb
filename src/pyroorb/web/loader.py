@@ -61,6 +61,21 @@ def _parse(text, obscodes, radar_out=None):
     return obs, "OBS80"
 
 
+def paste_meta(obs, fmt):
+    """The fit meta for observations the USER supplied (a paste, a paste merged into an
+    open fit, a browser-held set -- web/heldobs.py): named by the designations the
+    records themselves carry. Returns ``(meta, present)``, `present` being those
+    designations, sorted."""
+    present = sorted({o.get("designation") for o in obs if o.get("designation")})
+    return {
+        "designation": present[0] if present else engine_api.PASTE_PLACEHOLDER,
+        "designations": present or [engine_api.PASTE_PLACEHOLDER],
+        "combined": len(present) > 1,
+        "other_designations": present[1:],
+        "format": fmt,
+    }, present
+
+
 def fit_pasted(text, obscodes, force=False):
     """Parse a pasted obs blob and fit it. Returns the same payload shape as
     ``engine_api.run_fit`` (plus a ``fit_key`` the export endpoints can reuse), or
@@ -82,13 +97,7 @@ def fit_pasted(text, obscodes, force=False):
     # name). It is a DE440 perturber and can't be fit unperturbed by itself.
     if any(guards.is_pluto(c) for c in guards._pluto_candidates(obs=obs)) or any(guards.is_pluto(d) for d in present):
         return engine_api.pluto_banned_payload()
-    meta = {
-        "designation": present[0] if present else "pasted object",
-        "designations": present or ["pasted object"],
-        "combined": len(present) > 1,
-        "other_designations": present[1:],
-        "format": fmt,
-    }
+    meta, present = paste_meta(obs, fmt)
     if radar_rows:                                # blob-carried radar -> fit_orbit folds it in (CLI parity)
         meta["radar"] = radar_rows
     try:
@@ -162,14 +171,7 @@ def add_to_fit(text, obscodes, session=None, fit_key=None, force=False):
     # that falls inside or before the existing arc doesn't strand the arc display.
     combined = sorted(list(base_obs) + added, key=lambda o: o["jd_utc"])
 
-    present = sorted({o.get("designation") for o in combined if o.get("designation")})
-    meta = {
-        "designation": present[0] if present else "pasted object",
-        "designations": present or ["pasted object"],
-        "combined": len(present) > 1,
-        "other_designations": present[1:],
-        "format": fmt,
-    }
+    meta, present = paste_meta(combined, fmt)
     if radar_rows:                                # radar carried by the ADDED blob rides the union fit
         meta["radar"] = radar_rows
     # fit_obs_list manages the per-stage snapshot flag itself (so the fit-history

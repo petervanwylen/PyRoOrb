@@ -22,6 +22,7 @@ fractional convention.
 """
 
 from __future__ import annotations
+from pyroorb.delivered import fit_covariance
 
 from .opp_profile import nights_of, obs_night_ordinal
 
@@ -206,6 +207,7 @@ def check(astrometry, fit=None, rms_arcsec=None):
     return (not bad), bad
 
 
+@fit_covariance
 def _orbit_quality(fit):
     """The MPC's 3-night orbit-quality test.  ``(ok, reason)``."""
     if fit is None:

@@ -76,65 +76,17 @@ def cache_stem(desig):
     return s
 
 
-# Comet / interstellar type prefixes (MPC): C=long-period, P=periodic, D=defunct,
-# X=uncertain orbit, A=reclassified-asteroidal, I=interstellar.
-_COMET_TYPES = "CPDXAI"
+from pyroorb.packing import COMET_TYPES as _COMET_TYPES   # noqa: E402 -- one list, in packing
 
 
 def pack_designation(desig):
-    """Return the MPC packed designation for ``desig``, handling COMETS (which the
-    minor-planet packer in ``packing.pack`` returns ``None`` for -- it only knows
-    numbers and asteroid provisional designations).
-
-    Three comet shapes are recognised, peeled, and packed the MPC way:
-      * a numbered periodic comet -- ``1P``, ``73P`` (optional fragment
-        ``73P-C``) -> zero-padded number + type letter, e.g. ``0073P``;
-      * a true comet-form provisional -- ``C/2023 A3`` (a half-month letter
-        immediately followed by a number) -> type letter + ``packing.pack_comet``
-        core, e.g. ``CK23A030``;
-      * an asteroid-style provisional later flagged cometary -- ``P/2023 JN16``
-        (two letters) -> the bare 7-char asteroid packing ``K23J16N`` (via
-        ``packing.pack``), which is exactly what the MPC stores as that obs
-        record's trkSub; the comet type is carried separately, so it is NOT
-        prefixed here.
-    Anything still unpackable is returned unchanged rather than raising, so a fit
-    never dies on a purely cosmetic identifier.
-    """
+    """The MPC packed designation for ``desig`` in any form (``packing.pack_any``: numbers,
+    provisionals, surveys, comets, natural satellites); anything unpackable is returned
+    unchanged rather than raising, so a fit never dies on a purely cosmetic identifier."""
     from pyroorb import packing
     s = str(desig).strip()
-    native = packing.pack(s)             # plain number / asteroid provisional / survey
-    if native is not None:
-        return native
-    # Numbered periodic comet, optional fragment letter(s): 1P, 73P, 73P-C, 1I.
-    m = re.fullmatch(r"(\d+)([%s])(?:-([A-Za-z]+))?" % _COMET_TYPES, s)
-    if m:
-        num, typ, frag = m.groups()
-        return "%04d%s" % (int(num), typ) + (frag.lower() if frag else "")
-    # Comet-type prefix on a provisional designation: P/2023 JN16, C/2023 A3.
-    m = re.fullmatch(r"([%s])/(.+)" % _COMET_TYPES, s)
-    if m:
-        typ, core = m.groups()
-        core = core.split("-")[0].strip()             # drop a fragment suffix
-        # A comet-FORM core (one half-month letter then a digit) packs via pack_comet
-        # and KEEPS the type letter; an asteroid-FORM core (two letters) packs bare.
-        toks = core.split()
-        comet_form = (len(toks) == 2 and len(toks[1]) >= 2
-                      and toks[1][0].isalpha() and toks[1][1].isdigit())
-        packed = packing.pack_comet(core) if comet_form else packing.pack(core)
-        if packed is None:
-            return s
-        return (typ + packed) if comet_form else packed
-    # Natural-satellite provisional: S/2021 J 7 -> SK21J070. The MPC packs it exactly like
-    # a comet-form provisional, 'S' in the type-letter column 5 and the planet letter in the
-    # half-month slot (find_orb's xdesig.txt: 'SK16J010 J054S  Jupiter LIV = S/2016 J 1').
-    # Left unpacked, the 10-char readable form spilled across cols 1-12 and read back as a
-    # number 'S/2' in cols 1-5 beside a trksub '021 J 7'.
-    m = re.fullmatch(r"S/(\d{4}) ([JSUN]) ?(\d+)", s, re.IGNORECASE)
-    if m:
-        packed = packing.pack_comet("%s %s%s" % (m.group(1), m.group(2).upper(), m.group(3)))
-        if packed is not None:
-            return "S" + packed
-    return s
+    p = packing.pack_any(s)
+    return p if p is not None else s
 
 
 def _placed(fields):

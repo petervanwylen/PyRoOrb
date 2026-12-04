@@ -1,5 +1,5 @@
-"""Offline tests for the two find_orb ephemeris DISPLAY cuts (ephemerides.py):
-a faint-magnitude limit and "suppress unobservables".
+"""Offline tests for the ephemeris DISPLAY cuts (ephemerides.py): a faint-magnitude
+limit, a minimum solar elongation and "suppress unobservables".
 
 Both only hide rows -- no orbit, no fit and no network is involved, so these run on
 fabricated ephemeris rows plus (for the observer columns) the cached obscode table.
@@ -51,6 +51,24 @@ def test_faint_limit():
     kept, _ = ephemeris.filter_rows([_row(v_mag=20.0)], faint_limit=20.0)
     assert len(kept) == 1
     print("ok  faint limit")
+
+
+def test_min_elongation():
+    rows = [_row(elong_deg=150.0), _row(elong_deg=40.0), _row(elong_deg=None),
+            _row(elong_deg=60.0)]
+    kept, hidden = ephemeris.filter_rows(rows, min_elong_deg=60.0)
+    # unknown elongation is kept; exactly AT the limit is kept
+    assert [r["elong_deg"] for r in kept] == [150.0, None, 60.0], kept
+    assert hidden == {"elong": 1}, hidden
+    assert kept[1]["hidden_before"] == {"elong": 1}
+    assert "1 too close to the Sun" in ephemeris.hidden_note(hidden)
+    # precedence: faint before elongation before the unobservable reasons
+    rows = [_row(v_mag=25.0, elong_deg=10.0), _row(elong_deg=10.0, alt_deg=-5.0), _row()]
+    kept, hidden = ephemeris.filter_rows(rows, faint_limit=21.0, min_elong_deg=30.0,
+                                         suppress_unobservable=True)
+    assert hidden == {"faint": 1, "elong": 1}, hidden
+    assert kept[0]["hidden_before"] == {"faint": 1, "elong": 1}
+    print("ok  min elongation")
 
 
 def test_combined_and_counts():
@@ -146,9 +164,12 @@ def test_observer_columns_carry_moon_semidiameter():
 def test_server_query_parsing():
     """The ?faint= / ?unobs= query params the pane and the export both send."""
     from pyroorb.web import server
-    assert server._ephem_filters({}) == {"faint_limit": None, "suppress_unobservable": False}
-    assert server._ephem_filters({"faint": ["21.5"], "unobs": ["1"]}) == {
-        "faint_limit": 21.5, "suppress_unobservable": True}
+    assert server._ephem_filters({}) == {"faint_limit": None, "min_elong_deg": None,
+                                         "suppress_unobservable": False}
+    assert server._ephem_filters({"faint": ["21.5"], "elong": ["60"], "unobs": ["1"]}) == {
+        "faint_limit": 21.5, "min_elong_deg": 60.0, "suppress_unobservable": True}
+    assert server._ephem_filters({"elong": [""]})["min_elong_deg"] is None
+    assert server._ephem_filters({"elong": ["nan"]})["min_elong_deg"] is None
     assert server._ephem_filters({"faint": [""]})["faint_limit"] is None
     assert server._ephem_filters({"faint": ["junk"]})["faint_limit"] is None
     assert server._ephem_filters({"unobs": ["0"]})["suppress_unobservable"] is False

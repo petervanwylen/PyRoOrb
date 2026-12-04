@@ -26,6 +26,7 @@ Honest-failure contract: if the orbit has no Earth close approach in the search
 window, or perigee stays above the atmosphere, this returns an explicit "no
 impact" result -- never a fabricated crossing.
 """
+from pyroorb.delivered import fit_covariance
 import math
 import numpy as np
 from astropy.time import Time
@@ -352,6 +353,7 @@ def _ground_point(epoch_tdb, state, jd_center, h_km, backend, base_sim, half_win
     return None
 
 
+@fit_covariance
 def impact_footprint(fit, sigma=1.0, n_boundary=24, h_km=100.0, window_days=30.0,
                      t_start_utc=None, half_window_days=0.05, fd_step=0.1, backend=None):
     """Semilinear 1-sigma impact FOOTPRINT (Phase 1b) for a fitted orbit whose
@@ -709,6 +711,7 @@ def _assess_encounter(u, sigma, refit_fn, state0, epoch, backend, base_sim,
 _METHOD = "LOV b-plane (find_orb/NEODyS); 1-D, may miss post-deep-encounter impacts"
 
 
+@fit_covariance
 def impact_probability(fit, n_sigma=5.0, n_scan=21, window_days=365.0, backend=None,
                        encounter_jd=None, search_half_days=120.0, from_jd=None):
     """Phase-2 impact PROBABILITY via the Line of Variations on the b-plane (find_orb/NEODyS

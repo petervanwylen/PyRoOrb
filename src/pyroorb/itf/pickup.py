@@ -43,6 +43,7 @@ which is why the thresholds (``pickup_off_arcsec``, ``pickup_off_sigma``) can
 be blunt.
 """
 
+from pyroorb.delivered import fit_covariance
 import math
 
 from pyroorb.obs80 import mpc80_to_radec
@@ -168,6 +169,7 @@ def _placeable(stn, obscodes):
                                   or abs(lon_rcp_rsp[2]) > 1e-9)
 
 
+@fit_covariance
 def _offset_arcsec(fit, obscodes, lines):
     """``(offset, sigma)`` in arcsec between the orbit's prediction and what
     was observed, at the tracklet's middle observation and its own station.

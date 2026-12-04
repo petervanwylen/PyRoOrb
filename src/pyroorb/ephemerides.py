@@ -369,11 +369,14 @@ def unobservable_reason(row):
     return None
 
 
-def filter_rows(rows, faint_limit=None, suppress_unobservable=False):
-    """Apply the two find_orb display cuts, returning (kept_rows, counts). `counts` is a
-    reason -> number-dropped dict (``faint``/``horizon``/``daylight``/``moon``) so a caller
+def filter_rows(rows, faint_limit=None, suppress_unobservable=False, min_elong_deg=None):
+    """Apply the display cuts, returning (kept_rows, counts). `counts` is a reason ->
+    number-dropped dict (``faint``/``elong``/``horizon``/``daylight``/``moon``) so a caller
     can say what it hid rather than silently returning a short table. A row with no
     predicted magnitude (no H) survives the faint cut — unknown is not faint.
+    `min_elong_deg` hides epochs closer to the Sun than that solar elongation (an epoch AT
+    the limit is kept); a row counts once, under the first cut that drops it, in the order
+    faint, elongation, unobservable.
 
     Every RUN of dropped epochs also leaves a mark on the surviving row that follows it
     (``hidden_before``: the same reason -> count dict), or on the last kept row if the
@@ -387,6 +390,9 @@ def filter_rows(rows, faint_limit=None, suppress_unobservable=False):
         if (faint_limit is not None and r.get("v_mag") is not None
                 and r["v_mag"] > float(faint_limit)):
             reason = "faint"
+        elif (min_elong_deg is not None and r.get("elong_deg") is not None
+                and r["elong_deg"] < float(min_elong_deg)):
+            reason = "elong"
         elif suppress_unobservable:
             reason = unobservable_reason(r)
         if reason:
@@ -428,7 +434,8 @@ _HEADER = ("Date (UTC)           RA (J2000) Dec        delta    r      elong pha
            '"/min  mPA  sig-a" sig-b"  uPA  along" cross"')
 
 
-_HIDDEN_WORDS = {"faint": "too faint", "horizon": "below the horizon",
+_HIDDEN_WORDS = {"faint": "too faint", "elong": "too close to the Sun",
+                 "horizon": "below the horizon",
                  "daylight": "in daylight", "moon": "behind the Moon"}
 
 
@@ -443,7 +450,7 @@ def hidden_reasons(counts):
     """Just the "2 too faint, 3 below the horizon" clause of `hidden_note`, for a caller
     that supplies its own count (a per-break marker, say)."""
     return ", ".join(f"{counts[k]} {_HIDDEN_WORDS[k]}"
-                     for k in ("faint", "horizon", "daylight", "moon") if counts.get(k))
+                     for k in ("faint", "elong", "horizon", "daylight", "moon") if counts.get(k))
 
 
 def _break_line(counts):

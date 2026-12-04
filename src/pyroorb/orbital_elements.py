@@ -63,7 +63,12 @@ def element_vector(state_eq, epoch_tdb, mu=MU_SUN):
         M = (E - e*math.sin(E))
         n_mean = math.sqrt(mu/a**3)                                  # rad/day
         P = 2*math.pi/n_mean/365.25                                  # years
-        Tp = epoch_tdb - M/n_mean                                    # JD (perihelion)
+        # Tp = the perihelion passage NEAREST the epoch (M wrapped to [-pi, pi)), not the last
+        # one before it: an object a day before perihelion would otherwise show Tp a whole
+        # period ago, and the period-long jump would sit at perihelion (where Tp matters, and
+        # where Monte Carlo samples straddle it) instead of at aphelion. M itself stays 0-360.
+        M_near = (M + math.pi) % (2*math.pi) - math.pi
+        Tp = epoch_tdb - M_near/n_mean                               # JD (perihelion)
         M_deg = math.degrees(M) % 360
     elif e > 1.0 and a < 0:
         # Hyperbolic (1I, 2I, 3I): M = e sinh F - F is NOT an angle -- signed, negative before

@@ -50,6 +50,7 @@ A confirmed caution is moved to ``diagnostics`` under ``LEAVEOUT_NOTE``, never t
 trend prefix, so the CSV / megabatch review split no longer counts it.
 """
 
+from pyroorb.delivered import fit_covariance
 import math
 import re
 from .obs80_fields import is_companion, obs_unique_id
@@ -243,6 +244,7 @@ def _sky_cov(row):
             [cross, a * a * u[1] ** 2 + b * b * v[1] ** 2]]
 
 
+@fit_covariance
 def measure(unit_lines, combined_obs80, obscodes, registry=None, max_sec=30.0):
     """Leave ``unit_lines`` out of ``combined_obs80``, refit, and measure them.
 
@@ -313,6 +315,7 @@ def warm_predictive(fit, obs_ids, max_nfev=200):
     return fit.predict_without(picked, max_nfev=max_nfev, station_floor=True)
 
 
+@fit_covariance
 def influence(unit_lines, full_fit, loo_fit, obscodes):
     """How hard ``unit_lines`` PULL the orbit: their positions as predicted by the
     fit WITH them (``full_fit``) and by the fit WITHOUT them (``loo_fit``).

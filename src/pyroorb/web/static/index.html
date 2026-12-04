@@ -433,6 +433,9 @@ picked in the ITF search options.">
       <label>Faint limit (V)<input type="number" id="ephFaint" step="0.5" min="0" max="40"
         placeholder="none"
         title="Hide epochs predicted fainter than this V magnitude. Blank = show every epoch."></label>
+      <label>Min elongation (°)<input type="number" id="ephElong" step="5" min="0" max="180"
+        placeholder="none"
+        title="Hide epochs closer to the Sun than this solar elongation, in degrees. Blank = show every epoch."></label>
     </div>
     <!-- find_orb's "suppress unobservables": drop epochs the observatory could not shoot
          (target below the horizon, Sun up, or the Moon in the way). Meaningless for the
@@ -479,6 +482,7 @@ picked in the ITF search options.">
 <script src="/static/app.js"></script>
 <script src="/static/noticelog.js"></script>
 <script src="/static/expirednote.js"></script>
+<script src="/static/heldobs.js"></script>
 <script src="/static/submitconfirm.js"></script>
 <script src="/static/itfchoice.js"></script>
 <script src="/static/trksubpick.js"></script>

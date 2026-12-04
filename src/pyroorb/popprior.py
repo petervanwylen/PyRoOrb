@@ -43,6 +43,7 @@ that asks whether this object is unusual: hazard, MOID, PHA, impact, NEOCP ranki
 acceptance of a linkage. Those keep the likelihood-only family. An NEO at low elongation near the
 ecliptic is exactly the object this prior files under "main belt".
 """
+from pyroorb.delivered import fit_covariance
 import math
 import threading
 
@@ -331,6 +332,7 @@ def _most_probable_fit(fit):
     return mp
 
 
+@fit_covariance
 def lov_weights(fit, obscodes=None):
     """The population's weight along a fit's line of variations, or None without a LOV or any
     weight: Gaussian(k) x density x rho^4, the Jacobian from sky coordinates to Cartesian, read
@@ -352,6 +354,7 @@ def lov_weights(fit, obscodes=None):
     return {"k": k, "w": w, "rho": rho, "R": R, "vmag": vmag, "k_peak": float(k[int(np.argmax(w))])}
 
 
+@fit_covariance
 def lov_peak_state(fit, k_peak):
     """The orbit at LOV offset `k_peak`, re-corrected on the LOV hyperplane, or None."""
     u, sigma, refit = fit.lov_refit()
@@ -362,6 +365,7 @@ def lov_peak_state(fit, k_peak):
     return st if np.all(np.isfinite(st)) else None
 
 
+@fit_covariance
 def most_probable_lov_fit(fit):
     """The orbit to show on a multi-night arc whose delivered orbit the population all but rules
     out: the peak of the population along the line of variations, re-corrected on the LOV

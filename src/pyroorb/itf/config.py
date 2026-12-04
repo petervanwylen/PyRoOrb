@@ -268,6 +268,22 @@ class ItfConfig:
     # firing objects gain 2025 OZ629 (1/6 -> 6/6), lose nothing, and run 27%
     # faster (fans 32 -> 21).
     terminal_fan: bool = True
+    # A fan whose every variant stays within variant_width_deg of the nominal
+    # (variant_windows keeps only k=0) is the nominal orbit swept again in a
+    # fixed 2.5 deg box.  Its box earns links where the ORBIT is off -- bad
+    # astrometry in the seed (2026 JC5: a dropped seed span, truth 836" out),
+    # a wrong take (2025 HM11) -- and its LOV-refinement retry picks tracklets
+    # a few hundred arcsec off (2016 UZ230, 2025 OA565).  Measured over 1001
+    # live campaign objects (848 collapsed fans): seed fans after a NONE linear
+    # pass 294 fans / 5829 s / 18 verdict gains, after a POSSIBLE 261 / 4312 s /
+    # 21, terminal fans from a POSSIBLE take 83 / 1761 s / 9 -- each at or
+    # better than the campaign's ~386 s per link -- but terminal fans from a
+    # take already LINKED 210 / 4923 s / 0 verdict gains (3 extra tracklets).
+    # "linked": skip a collapsed fan from a LINKED take only; "always": every
+    # collapsed fan runs.  Fans of two or more variants are untouched.
+    # Default "always": "linked" loses those 3 tracklets (2025 NC574, 2014
+    # QE493, 2015 XS237 each one fewer), and no tracklet may be lost.
+    one_variant_fan: str = "always"
     # When the search holds BOTH a LINKED linkage and a reviewable 0.6 that
     # links strictly more of the ITF (the 0.6 adds oppositions too thin to
     # submit, e.g. two single-night ones -- 2014 GV99), it returns both: this
@@ -1278,6 +1294,20 @@ class ItfConfig:
     # unverifiable orbit does not get NEO privileges).
     neo_waiver_q: float = 1.3
     neo_waiver_max_e: float = 1.0
+    # Two more ways through the opposition profile for a ONE-opposition linkage
+    # (see search.opp_profile_gate and search.one_opp_chimera_pass).  The span
+    # clauses refused a linkage whose seed and added tracklets sit weeks apart in
+    # one opposition: 2026 VE36 (a 6-day seed of 5 nights in 3 spans) plus a
+    # tracklet 32 days earlier at P(match) 0.998, 4/4 kept, seed rms 0.099" ->
+    # 0.103", which the MPC's own rules accept.  Nights are the cheap test:
+    # this many calendar nights in the one opposition pass whatever the spans.
+    one_opp_clear_nights: int = 5
+    # When the span and night clauses both refuse a 3+ night one-opposition
+    # linkage, the chimera rule (srsearch.chimera_warnings' two judges) may clear
+    # it: every link scorer that can score it gives a verdict and none objects,
+    # and at 3 nights the 2-3 night chimera guard confirms it too.  A check that
+    # cannot run, or cannot score the linkage, never clears it.  False disables.
+    one_opp_chimera_pass: bool = True
     # Confirmed-pair upgrade of the thin 1.75-opposition profile: when the
     # DEPTH-0 sweep's top-2 tracklets by ML rank are what the search links --
     # either taken TOGETHER in one trial, or ending up as exactly the accepted
@@ -1431,6 +1461,20 @@ class ItfConfig:
     # the harness, the suite -- keeps today's behaviour and today's cost.
     show_n_rivals: int = 0                # 0 = never count
     show_rival_count_max_linkers: int = 3      # suppress at this many linkers
+    # ...UNLESS the taken candidate is a standout on BOTH axes (measured on
+    # 2014 WB619): its own P(match) is at least
+    # show_chi2_standout_min_ml AND its new night fits its own noise (reduced
+    # chi2) at least show_chi2_standout_margin times tighter than the best of
+    # the rivals that also link.  The count says "several tracklets fit"; it
+    # does not say they fit EQUALLY, and WB619's P10IP4l fitted at red-chi2
+    # 0.16 against 1.85 / 2.88 for the other linkers.  The margin is what keeps
+    # 702590's crowd out: its 3-4 linkers fitted alike (0.42-0.91"), and the
+    # lowest of a near-tie is a coin flip.  In the 08-19 study (28 counting
+    # passes) no wrong show had P >= 0.95 at all, so the exemption reopens
+    # nothing that study closed -- and it was never exercised there either:
+    # it rests on WB619 alone.  min_ml > 1 disables it.
+    show_chi2_standout_min_ml: float = 0.95
+    show_chi2_standout_margin: float = 2.0
     # (c) Tier: 'likely' (vs the plainer 'possible') when the new tracklet fits
     #     tightly (reduced chi2 per dof at or under this) AND the best candidate
     #     clears a higher ml_p bar -- same statistics, one boundary.

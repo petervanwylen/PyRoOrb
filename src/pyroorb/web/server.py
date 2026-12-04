@@ -16,6 +16,10 @@ Endpoints:
     POST /api/fit_text          fit a pasted OBS80 / ADES blob  (body = raw text)
     POST /api/add_obs           merge a pasted blob into the open fit + re-fit
                                 (body = raw text; ?session=/?fit_key= identify the open fit)
+    GET  /api/obs_snapshot      the open fit's observations, for the page to hold when they
+                                did not all come from the designation (?session=/?fit_key=)
+    POST /api/fit_held          fit a held snapshot -- an expired fit's own observations,
+                                no fetch (body = the snapshot JSON; web/heldobs.py)
     POST /api/fullstep          differential correction on the edited obs set
                                 {session, mask, single} -- single:true = ONE step (Full step),
                                 else re-solve to convergence (Multi-step)
@@ -56,7 +60,7 @@ Endpoints:
                                 {filename, document} for a client-side file download
     GET  /api/export/mpec       find_orb-style pseudo-MPEC (HTML) for ?desig= or ?key=
     GET  /api/export/ephem      fixed-width ephemeris table for ?desig= or ?key=
-                                (?faint=MAG / ?unobs=1 apply find_orb's display cuts)
+                                (?faint=MAG / ?elong=DEG / ?unobs=1 apply the display cuts)
     GET  /api/export/state      cartesian state (x,y,z,dx,dy,dz) + 6x6 covariance as
                                 JSON, equatorial AND ecliptic J2000, for ?session=/?key=/?desig=
     GET  /api/export/covar      find_orb's covar.json (covar / state_vect / epoch, ecliptic
@@ -87,6 +91,7 @@ Endpoints:
 Web add-ons (web/addons.py) add their own routes, pages, Tools-menu links and scripts; the
 server serves whatever the installed add-ons register and knows none of them by name.
 """
+import math
 import os
 import sys
 import json
@@ -108,6 +113,7 @@ if __name__ == "__main__":
     utf8_stdio()
 from pyroorb.web import engine_api  # noqa: E402
 from pyroorb.web import loader      # noqa: E402  (paste-an-obs-blob loader)
+from pyroorb.web import heldobs     # noqa: E402  (observations the page keeps for a re-fit)
 from pyroorb.web import exporters   # noqa: E402  (pseudo-MPEC + ephemeris text)
 from pyroorb.web import fitcache    # noqa: E402  (reuse / re-derive a fit for export)
 from pyroorb.web import webmem      # noqa: E402  (the /memory attribution page)
@@ -422,17 +428,20 @@ def _memory_report(want_misc, authed):
 
 
 def _ephem_filters(qs):
-    """find_orb's two ephemeris display cuts as read off the query string, shared by the
-    JSON pane and the text export so both hide exactly the same epochs:
-    ``?faint=21.5`` (V-mag limit; absent/blank/non-numeric = no limit) and
-    ``?unobs=1`` (suppress epochs the observatory can't shoot)."""
-    raw = (qs.get("faint") or [""])[0]
-    try:
-        faint = float(raw) if str(raw).strip() != "" else None
-    except ValueError:
-        faint = None
+    """The ephemeris display cuts as read off the query string, shared by the JSON pane
+    and the text export so both hide exactly the same epochs: ``?faint=21.5`` (V-mag
+    limit), ``?elong=60`` (minimum solar elongation, degrees) -- for both, absent, blank
+    or non-numeric means no limit -- and ``?unobs=1`` (suppress epochs the observatory
+    can't shoot)."""
+    def number(key):
+        raw = (qs.get(key) or [""])[0]
+        try:
+            v = float(raw) if str(raw).strip() != "" else None
+        except ValueError:
+            return None
+        return v if v is None or math.isfinite(v) else None
     unobs = (qs.get("unobs") or ["0"])[0]
-    return {"faint_limit": faint,
+    return {"faint_limit": number("faint"), "min_elong_deg": number("elong"),
             "suppress_unobservable": str(unobs).lower() in ("1", "true", "yes", "on")}
 
 
@@ -625,6 +634,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/fit_start": "fit",
         "/api/fit_text": "paste",
         "/api/add_obs": "paste",
+        "/api/fit_held": "paste",
         "/api/reauto": "paste",
         "/api/itf_search": "itf",
         "/api/random_object": "random",
@@ -799,6 +809,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": errors.describe(ex)})
         if path == "/healthz":
             return self._send(200, self._healthz())
+        if path == "/api/obs_snapshot":
+            # the open fit's observations, for the page to hold (web/heldobs.py)
+            try:
+                return self._send(200, heldobs.snapshot(
+                    session=(qs.get("session") or [""])[0] or None,
+                    fit_key=(qs.get("fit_key") or [""])[0] or None,
+                    max_bytes=_MAX_BODY_BYTES - 4096))
+            except Exception as ex:
+                return self._send(200, {"ok": False, "error": errors.describe(ex)})
         if path == "/api/export/mpec":
             return self._export_mpec(qs)
         if path == "/api/export/ephem":
@@ -911,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
         if sid:
             fit = engine_api.session_fit(sid)
             if fit is not None:
-                return fit
+                return engine_api.display_fit(fit)
             # session expired (evicted after _SES_MAX): fall through to key/desig so
             # the export still succeeds rather than dead-ending on a stale handle.
         key = (qs.get("key") or [""])[0]
@@ -919,12 +938,13 @@ class Handler(BaseHTTPRequestHandler):
             fit = fitcache.get(key)
             if fit is None:
                 raise ValueError("export handle expired -- re-fit the object")
-            return fit
+            return engine_api.display_fit(fit)
         desig = (qs.get("desig") or [""])[0]
         if not desig:
             raise ValueError("missing ?desig= or ?key=")
         force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
-        return fitcache.get_by_desig(desig, engine_api._obscodes(), force=force)
+        return engine_api.display_fit(
+            fitcache.get_by_desig(desig, engine_api._obscodes(), force=force))
 
     def _export_mpec(self, qs):
         try:
@@ -1173,6 +1193,23 @@ class Handler(BaseHTTPRequestHandler):
                         fit_key=(qs.get("fit_key") or [""])[0] or None,
                         force=force),
                     _SYNC_FIT_DEADLINE, label="add_obs"))
+            except Exception as ex:
+                return self._send(200, {"ok": False, "error": errors.describe(ex)})
+        if u.path == "/api/fit_held":
+            # A full fit of the observations the page kept (web/heldobs.py) -- admitted
+            # through the pool like the two paste routes above, for the same reason.
+            raw = self._read_body()
+            if raw is None:
+                return
+            try:
+                snap = json.loads(raw or b"{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return self._send(400, {"ok": False, "error": "bad JSON body"})
+            force = (parse_qs(u.query).get("force") or ["0"])[0] in ("1", "true", "yes")
+            try:
+                return self._send(200, engine_api.fitqueue.run_bounded(
+                    lambda: heldobs.fit_held(snap, engine_api._obscodes(), force=force),
+                    _SYNC_FIT_DEADLINE, label="held"))
             except Exception as ex:
                 return self._send(200, {"ok": False, "error": errors.describe(ex)})
         addon_post = addons.route("POST", u.path)

@@ -3603,7 +3603,7 @@ def test_one_night_show_gate():
             ml_ps=(0.32, 0.0, 0.0),
             winner_rank=0, trials_failed=(), rivals_link=(), trial_size=1,
             U=3.73, opps=OPP_TWO_THIN, seed_dropped=0, trk_b_resid=None,
-            multinight=False, n_rivals=0):
+            multinight=False, n_rivals=0, rival_redchi2=None):
         """Drive the gate.  ``ml_ps`` is the WHOLE ML-scored field best-first;
         ``winner_rank`` is the field position of the tracklet the trial queue took;
         ``trials_failed`` the ranks the trial queue already tried and rejected; and
@@ -3664,6 +3664,13 @@ def test_one_night_show_gate():
             mp.setattr(S, "worst_mag_residual", lambda fit: (0.0, None))
             mp.setattr(S, "two_axis_trend_warning", lambda *a, **k: None)
             mp.setattr(S.pickup, "review", lambda *a, **k: [])
+            if rival_redchi2 is not None:
+                # a rival's own-night fit, by rank (the stub astrometry has no
+                # real obs ids to score); the winner keeps the real measure
+                real = S._new_redchi2
+                mp.setattr(S, "_new_redchi2", lambda fit, text: (
+                    rival_redchi2.get(int(text.strip()[4:]), 1.0)
+                    if text.startswith("RANK") else real(fit, text)))
             a = S._assess(ctx, trial, "\n".join(seed_lines) + "\n" + out, out,
                           5, trial_meta, 0)
             a = dataclasses.replace(a, profile=opps, profile_ok=False)
@@ -3902,6 +3909,33 @@ def test_one_night_show_gate():
     assert r_none.verdict is SearchVerdict.POSSIBLE, r_none.reason
     assert r_none.vetting["exhaustion"]["rival_count"]["n_linking"] == 0
     assert any("none link" in w for w in r_none.warnings), r_none.warnings
+
+    # ...UNLESS the taken night is a standout on BOTH axes (measured on
+    # 2014 WB619): P >= 0.95 AND its own night fits at least 2x
+    # tighter (reduced chi2) than the best of the rivals that also link.  The
+    # winner here fits at 0.09 (0.3" on 1" sigmas).
+    r_wb = run(ml_ps=dense, rivals_link=(1, 2, 3), n_rivals=6,
+               rival_redchi2={1: 1.85, 2: 2.88, 3: 0.5})
+    assert r_wb.verdict is SearchVerdict.POSSIBLE, r_wb.reason
+    so = r_wb.vetting["exhaustion"]["chi2_standout"]
+    assert so["nearest_rival_redchi2"] == 0.5 and so["winner_ml_p"] == 0.999, so
+    multi = [w for w in r_wb.warnings if "not necessarily the only" in w]
+    assert len(multi) == 1 and "3 also link" in multi[0], multi
+    assert "stands out from them" in multi[0] and "0.50" in multi[0], multi
+    # a near-tie is NOT a standout: the lowest of equal fits is a coin flip
+    # (702590's crowd fitted alike) -- 0.09 vs 0.15 is under the 2x margin
+    r_tie = run(ml_ps=dense, rivals_link=(1, 2, 3), n_rivals=6,
+                rival_redchi2={1: 0.15, 2: 2.0, 3: 2.0})
+    assert r_tie.fit is None and "at least 3 of the 6" in r_tie.reason, r_tie.reason
+    # ...nor a clearly-best fit whose OWN P is under 0.95 (the field's best is
+    # someone else's score: the winner here is rank 1 at 0.9)
+    r_lowp = run(ml_ps=dense, winner_rank=1, rivals_link=(0, 2, 3), n_rivals=6,
+                 rival_redchi2={0: 2.0, 2: 2.0, 3: 2.0})
+    assert r_lowp.fit is None, r_lowp.reason
+    # ...and a non-linker's fit is never compared (it did not link)
+    r_nl = run(ml_ps=dense, rivals_link=(1, 2, 3), n_rivals=6,
+               rival_redchi2={1: 2.0, 2: 2.0, 3: 2.0, 4: 0.01})
+    assert r_nl.verdict is SearchVerdict.POSSIBLE, r_nl.reason
 
     # a SOLE STANDOUT never pays for the count -- exclusivity was measured
     r_sole = run(n_rivals=6)

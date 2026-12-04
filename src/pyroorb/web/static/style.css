@@ -491,12 +491,10 @@ table.kv td.os-optin { white-space: nowrap; color: var(--warn); }
 .eph-chk.disabled { opacity: .5; cursor: default; }
 /* tally of the epochs the display cuts removed, above the ephemeris table */
 .eph-hidden { color: var(--muted); font-size: 11.5px; padding: 6px 8px; }
-/* ... and the break standing in for each removed RUN, inside the table: a dashed rule
-   so two rows either side of it are never read as consecutive epochs. */
-.eph-break td { color: var(--muted); font-size: 10.5px; text-align: center;
-  padding: 3px 8px; background: none;
-  border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); }
-.eph-break:hover td { background: none; }
+/* ... and each removed RUN inside the table gets the observations table's apparition
+   separator (tr.appbreak above) on the row before it; a run before the first row lines
+   that row's top instead, so two rows either side of a gap never read as consecutive. */
+table.obs tr.gapabove td { border-top: 1px solid #545d68; }
 
 /* ===========================================================================
    Responsive — desktop (>1100px) keeps the original 3-column grid untouched.

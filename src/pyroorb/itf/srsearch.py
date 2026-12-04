@@ -50,6 +50,7 @@ gates -- and, for anything sent, a chimera guard -- decide.  With nothing of the
 for over half of all seeds.
 """
 from __future__ import annotations
+from pyroorb.delivered import fit_covariance
 
 import math
 import time
@@ -807,6 +808,7 @@ def _passes(fit, cfg, n_expected, pardoned=frozenset()):
             and fit.get("max_z", 99.0) <= cfg.accept_max_z)
 
 
+@fit_covariance
 def sr_search(seed_obs, source, obscodes, cfg=None, log=None):
     """The single-tracklet ITF search: ``seed_obs`` (engine observation dicts carrying
     ``obs80_line``) against ``source`` (``window_rows`` + ``tracklet_obs80``).  Returns an
@@ -918,6 +920,7 @@ ROUTE_MAX_FIT_ARC_DAYS = 180.0
 ROUTE_FIT_MAX_SEC = 20.0
 
 
+@fit_covariance
 def seed_determined(obs80_text, obscodes, max_sec=ROUTE_FIT_MAX_SEC):
     """Does the seed's own fit fix a distance?
 
@@ -990,6 +993,7 @@ def apparition_config(cfg, seed_jd, half_days=180.0):
                    ephem_steps=int(2 * half_days / cfg.ephem_step_days), archive_start="")
 
 
+@fit_covariance
 def sr_then_itf(seed_obs, source, obscodes, primary_desigs, itf_cfg, sr_cfg=None,
                 log=None, apparition_only=False, **search_kw):
     """The single-tracklet search, then -- when it links -- the regular ITF search seeded
@@ -1024,6 +1028,7 @@ def sr_then_itf(seed_obs, source, obscodes, primary_desigs, itf_cfg, sr_cfg=None
     return sr, itf
 
 
+@fit_covariance
 def sr_then_apparition(seed_obs, source, obscodes, primary_desigs, itf_cfg, sr_cfg=None,
                        log=None, **search_kw):
     """:func:`sr_then_itf` over the seed's apparition only."""

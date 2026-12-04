@@ -27,6 +27,7 @@ Like the rest of impact monitoring this is an opt-in leaf product on a converged
 never touches the fit, so there is zero regression-suite risk. For an operational, century-
 scale keyhole search defer to JPL Sentry / ESA NEODyS.
 """
+from pyroorb.delivered import fit_covariance
 import math
 
 import numpy as np
@@ -278,6 +279,7 @@ def _assess_keyhole(fit, k_center, t1_utc, t2_center_utc, backend, base_sim, u, 
             "impact_velocity_km_s": v_imp}
 
 
+@fit_covariance
 def find_keyholes(fit, years=12.0, from_jd=None, backend=None, n_sigma=5.0, n_probe=25,
                   h_max=12, max_deflector_perigee_km=2.0e6, post_days=180.0):
     """Locate keyholes on the deepest Earth encounter in the forward window and estimate the

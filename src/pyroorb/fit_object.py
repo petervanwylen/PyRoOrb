@@ -21,6 +21,7 @@ import time as _stime
 from pathlib import Path
 import numpy as np
 from astropy.time import Time
+from pyroorb.delivered import fit_covariance
 
 from pyroorb.forward_model import los_unit, build_base_sim
 from pyroorb.obs80 import pack_designation, cache_stem
@@ -51,6 +52,7 @@ ROOT = Path(__file__).parent
 # ---------------------------------------------------------------------------
 # Orbit fit  (range-search IOD multi-start + LM differential correction)
 # ---------------------------------------------------------------------------
+@fit_covariance
 @_arc_extend_mod.bridge_failure_scope
 def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=False,
               auto_nongrav=None, _allow_sn_drop=True, mpc_seed=None, center=None,
@@ -1844,6 +1846,7 @@ def _deliver_nongrav_orbit(ctx, fit, model, result, mask, ng_diag=None,
     return _build_orbit(ctx2, state, mask, result, fit.history)
 
 
+@fit_covariance
 def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
                    mask=None, revert_if_worse=True, tol=1e-10, constraints=None,
                    profile_seed=True, profile_sigmas=True, radial_seed_all=False,
@@ -4846,6 +4849,7 @@ def _caller_mask(fit, mask):
     return m
 
 
+@fit_covariance
 def refit_constrained(fit, constraints, max_nfev=200, verbose=False, mask=None,
                       tighten=CONSTRAINT_TIGHTEN):
     """Re-solve a converged orbit with one or more ELEMENT CONSTRAINTS held fixed --
@@ -5290,6 +5294,7 @@ def refine_asteroids(fit, force=False, max_iter=6, verbose=False, mask=None):
     return fit2
 
 
+@fit_covariance
 def post_discovery_tail(f, obscodes, radar_rows=(), verbose=False):
     """_finalize's POST-DISCOVERY tail for an orbit whose nongrav model was discovered on a
     FINISHED fit (discover_nongrav_after_field): the radar refine, the final stale-exclusion
@@ -5329,6 +5334,164 @@ def post_discovery_tail(f, obscodes, radar_rows=(), verbose=False):
     return f, getattr(f, "nongrav_model", None)
 
 
+# Delivery polish of a discovered nongrav orbit. The delivered LM can stop on its step test far
+# above its own minimum: measured on 25 multi-return comets and 23 nongrav fixtures, 43P's
+# comet3 sat at chi2 7931 where the same obs reach ~5930 (and, converged, comet2 -- JPL's model,
+# A1 3.98e-9 / A2 1.33e-10 against 4.2e-9 / 1.3e-10 -- is the justified rung), 2007 XB23's
+# Yarkovsky at 57 where ~31 is reached; the other 46 did not move. A re-seed loop on every
+# delivery-tolerance refit INSIDE discovery made two objects worse (a different intermediate
+# state sends the later settle elsewhere), so the polish acts on the finished orbit only:
+# same model, same obs, keep-the-better, nothing downstream.
+NG_POLISH_ROUNDS = 4         # full-budget LM rounds, each seeded from the last
+NG_POLISH_NFEV = 400         # per round (the discovery comparison budget is 40)
+NG_POLISH_REL = 1e-4         # stop once a round gains less than this fraction of chi2
+NG_POLISH_STILL = 1e-3       # last round still gaining this much: try a second epoch
+                             # (43P: still falling after 6 x 400 at its 2010.8 epoch,
+                             # converged in a few evals at the arc's middle)
+
+
+def _ng_chi2(f):
+    return float(f.rms_normalized()) ** 2 * f.n_resids()
+
+
+def _ng_polish_rounds(base, model, mask, seed, asteroids):
+    """Full-budget LM rounds of `model` from `seed`, each from the last; (fit, chi2) of the
+    lowest, or (None, inf) when none converged to a finite chi2."""
+    best, best_c, cur = None, float("inf"), np.asarray(seed, float)
+    last_gain = 0.0
+    for _ in range(NG_POLISH_ROUNDS):
+        f = refine_nongrav(base, model, mask=mask, max_nfev=NG_POLISH_NFEV,
+                           revert_if_worse=False, profile_seed=False, profile_sigmas=False,
+                           seed_state=cur, asteroids=asteroids)
+        c = _ng_chi2(f)
+        if not np.isfinite(c) or c >= best_c:
+            last_gain = 0.0
+            break
+        last_gain = (best_c - c) / c if np.isfinite(best_c) else 1.0
+        best, best_c = f, c
+        if last_gain < NG_POLISH_REL:
+            break
+        cur = _lift_nongrav_state(f, model)
+    return best, best_c, last_gain
+
+
+def _ng_polish_other_epoch(fit, model, mask, asteroids):
+    """The same model solved at the median included observation's epoch, the orbit carried
+    there along its own nongrav trajectory (fit, chi2), or (None, inf)."""
+    from pyroorb.ephemerides import _nongrav_pair
+    from pyroorb.products import fit_asteroids
+    ctx = fit._ctx
+    t = np.asarray(ctx["times_tdb"], float)[np.asarray(mask, bool)]
+    ep = float(np.median(t))
+    if abs(ep - float(fit.epoch_tdb)) < 30.0:
+        return None, float("inf")
+    pair = _nongrav_pair(fit)
+    _ast = fit_asteroids(fit)
+    st = ctx["backend"].predict_state(ctx["fit_base"], float(fit.epoch_tdb),
+                                      np.asarray(fit._state, float)[:6], ep, nongrav=pair,
+                                      **({"asteroids": _ast} if _ast else {}))
+    st = np.asarray(st, float)
+    if not np.all(np.isfinite(st)):
+        return None, float("inf")
+    base = reanchor_fit_to_epoch(fit, ep, mask=mask)
+    seed = _lift_nongrav_state(fit, model)
+    seed[:6] = st
+    f, c, _ = _ng_polish_rounds(base, model, mask, seed, asteroids)
+    return f, c
+
+
+def _ng_reselect_comet(fit, polished, asteroids):
+    """After a polish that moved chi2 past the BIC margin, ask the comet model sequence's
+    one-step question again on CONVERGED neighbours: is the delivered rung still justified
+    over the one below, and is the one above justified over it? Returns (fit, model, note)."""
+    import pyroorb.nongrav as ng
+    order = ["comet1", "comet2", "comet3"]
+    model = polished.nongrav_model
+    if model not in order:
+        return polished, model, None
+    mask = np.asarray(polished._mask, bool)
+    N = polished.n_resids()
+    k = {m: 6 + len(ng.model(m)["params"]) for m in order}
+    i = order.index(model)
+    c_cur = _ng_chi2(polished)
+    if i > 0:
+        below = order[i - 1]
+        f_b, c_b, _ = _ng_polish_rounds(polished, below, mask,
+                                        _lift_nongrav_state(polished, below), asteroids)
+        if f_b is not None and not _comet_step_justified(c_b, k[below], c_cur, k[model], N):
+            return f_b, below, f"{model} not justified over a converged {below}"
+    if i < len(order) - 1:
+        above = order[i + 1]
+        f_a, c_a, _ = _ng_polish_rounds(polished, above, mask,
+                                        _lift_nongrav_state(polished, above), asteroids)
+        if (f_a is not None and _comet_phys_ok(f_a, ng.model(above)["params"])
+                and _comet_step_justified(c_cur, k[model], c_a, k[above], N)):
+            return f_a, above, f"converged {above} justified over {model}"
+    return polished, model, None
+
+
+def polish_nongrav_delivery(fit, verbose=False):
+    """The finished nongrav orbit re-solved, same model and obs, until it stops moving (see
+    NG_POLISH_*); kept only when lower. A radar orbit is left alone (its delivered state is the
+    joint radar solution, whose optical chi2 is not the thing to minimise). When the polish
+    moves the chi2 by more than NONGRAV_BIC_MARGIN, a comet's model choice -- made on the
+    unconverged numbers -- is asked again on converged neighbours. PYROORB_NG_POLISH=0 off.
+    Returns the orbit; the record rides on ``nongrav_discovery["polish"]``."""
+    model = getattr(fit, "nongrav_model", None)
+    if (os.environ.get("PYROORB_NG_POLISH", "1") == "0" or not model or model == "none"
+            or getattr(fit, "_ctx", None) is None):
+        return fit
+    rec = {"model_in": model, "chi2_in": _ng_chi2(fit)}
+    if _radar_input(fit) is not None:
+        rec["skipped"] = "radar orbit"
+        _ng_polish_record(fit, rec)
+        return fit
+    asteroids = getattr(fit, "asteroids", False) or False
+    mask = np.asarray(fit._mask, bool)
+    try:
+        best, c, gain = _ng_polish_rounds(fit, model, mask, _lift_nongrav_state(fit, model),
+                                          asteroids)
+        rec["chi2_rounds"] = c
+        if gain >= NG_POLISH_STILL and best is not None:
+            f_e, c_e = _ng_polish_other_epoch(best, model, mask, asteroids)
+            rec["chi2_other_epoch"] = c_e
+            if f_e is not None and c_e < c:
+                best, c = f_e, c_e
+        if best is None or not c < rec["chi2_in"] - 1e-6:
+            rec["kept"] = False
+            _ng_polish_record(fit, rec)
+            return fit
+        out, out_model = best, model
+        if rec["chi2_in"] - c > NONGRAV_BIC_MARGIN:
+            out, out_model, why = _ng_reselect_comet(fit, best, asteroids)
+            if why:
+                rec["reselected"] = why
+        # deliver with the reported (profile) sigmas, from the converged state: one tight
+        # LM that starts at the minimum
+        out = refine_nongrav(out, out_model, mask=mask, max_nfev=NG_POLISH_NFEV,
+                             revert_if_worse=False, profile_seed=False,
+                             seed_state=_lift_nongrav_state(out, out_model), asteroids=asteroids)
+    except Exception as ex:
+        rec["error"] = f"{type(ex).__name__}: {ex}"
+        _ng_polish_record(fit, rec)
+        return fit
+    for key, val in vars(fit).items():          # the delivered orbit's records ride along
+        if not key.startswith("_") and key not in vars(out):
+            setattr(out, key, val)
+    rec.update(kept=True, model_out=out_model, chi2_out=_ng_chi2(out))
+    _ng_polish_record(out, rec)
+    if verbose:
+        print(f"  polish: {model} chi2 {rec['chi2_in']:.1f} -> {out_model} {rec['chi2_out']:.1f}")
+    return out
+
+
+def _ng_polish_record(f, rec):
+    d = dict(getattr(f, "nongrav_discovery", None) or {})
+    d["polish"] = rec
+    f.nongrav_discovery = d
+
+
+@fit_covariance
 def discover_nongrav_after_field(fit, obscodes, radar_rows=(), auto_nongrav=None,
                                  verbose=False):
     """Non-gravitational discovery on a FINISHED fit whose asteroid field is already settled
@@ -5376,7 +5539,9 @@ def discover_nongrav_after_field(fit, obscodes, radar_rows=(), auto_nongrav=None
             fit.nongrav_discovery = record
         return fit, getattr(fit, "nongrav_model", None)
     found.nongrav_discovery = record
-    return post_discovery_tail(found, obscodes, radar_rows, verbose=verbose)
+    found, model = post_discovery_tail(found, obscodes, radar_rows, verbose=verbose)
+    found = polish_nongrav_delivery(found, verbose=verbose)
+    return found, getattr(found, "nongrav_model", None)
 
 
 def _radar_input(fit):
@@ -5404,6 +5569,7 @@ def _reapply_radar(f, radar_in, verbose=False):
         return f
 
 
+@fit_covariance
 def refine_perturbers(fit, max_iter=6, verbose=False, mode="auto"):
     """Add the asteroid perturbers the observations call for (perturbers.screen), and refit.
 
@@ -5542,6 +5708,7 @@ def refine_perturbers(fit, max_iter=6, verbose=False, mode="auto"):
     return done(fit2, kept=True, extras=fit2.extra_perturbers, **info)
 
 
+@fit_covariance
 def perturb_with_all(fit, max_iter=6, verbose=False):
     """`fit` redone in the whole extra-perturber kernel (the 16 + every other body, 343 in all,
     the object itself excepted), kept unconditionally: the field asked for, not one the screen
@@ -7391,8 +7558,14 @@ class FittedOrbit:
         self.perturber_window = (dict(meta["perturber_window"])
                                  if meta.get("perturber_window") else None)
         self._elem = element_vector(self._state, epoch_tdb)
-        self._state_cov = self._compute_state_cov()
-        self._elem_cov = self._compute_elem_cov()
+        # The fit's own covariance; the delivered one (loosened observation errors, never
+        # smaller) is formed on first use outside `delivered.fit_covariance` -- see _param_inverse.
+        # The state covariance is the top-left 6x6 of the FULL inverse: with a nongrav model that
+        # marginalises over the out-gassing parameters (not the inverse of the state block alone).
+        self._state_cov_fit = self._fit_param_inverse()[:6, :6]
+        G = self._elem_jacobian()
+        self._elem_cov_fit = G @ self._state_cov_fit @ G.T
+        self._delivered_cache = None
 
     @property
     def perturbers_all(self):
@@ -7403,10 +7576,51 @@ class FittedOrbit:
 
     # --- covariance machinery -------------------------------------------
     def _param_inverse(self):
-        """`s^2 (J^T J)^-1` over the WHOLE solved parameter vector, in the LM's own units.
+        """The covariance over the whole solved parameter vector, in the LM's own units: the
+        DELIVERED one (observation errors loosened where the data show them understated,
+        `delivered.delivered_param_inverse`), or the fit's own inside `delivered.fit_covariance`,
+        where every internal decision runs. The delivered one is never smaller."""
+        from pyroorb import delivered
+        if delivered.using_fit_covariance():
+            return self._fit_param_inverse()
+        return self._delivered_parts()[0]
 
-        The one place the fit's covariance is formed; `_compute_state_cov` takes its 6x6
-        corner and `parameter_covariance` publishes all of it."""
+    def _delivered_parts(self):
+        """(full inverse, state cov, element cov) under the delivered error model, cached against
+        the result and mask they were computed from."""
+        from pyroorb import delivered
+        key = (id(self._res), self._mask.tobytes())
+        cache = getattr(self, "_delivered_cache", None)
+        if cache is None or cache[0] != key:
+            full = delivered.delivered_param_inverse(self, self._fit_param_inverse())
+            st = full[:6, :6]
+            G = self._elem_jacobian()
+            cache = (key, (full, st, G @ st @ G.T))
+            self._delivered_cache = cache
+        return cache[1]
+
+    @property
+    def _state_cov(self):
+        from pyroorb import delivered
+        fit_cov = self.__dict__.get("_state_cov_fit", self.__dict__.get("_state_cov"))
+        if delivered.using_fit_covariance():
+            return fit_cov
+        return self._delivered_parts()[1]
+
+    @property
+    def _elem_cov(self):
+        from pyroorb import delivered
+        fit_cov = self.__dict__.get("_elem_cov_fit", self.__dict__.get("_elem_cov"))
+        if delivered.using_fit_covariance():
+            return fit_cov
+        return self._delivered_parts()[2]
+
+    def _fit_param_inverse(self):
+        """`s^2 (J^T J)^-1` over the WHOLE solved parameter vector, in the LM's own units: the
+        fit's OWN covariance (what every internal decision was calibrated against).
+
+        The one place the fit's covariance is formed; the delivered covariance is built from the
+        same Jacobian (`delivered.delivered_param_inverse`)."""
         J = np.asarray(self._res.jac)               # d(norm resid)/d(params), m x (6[+k])
         npar = J.shape[1]                           # 6, or 6+k with a nongrav model
         dof = max(1, J.shape[0] - npar)
@@ -7480,16 +7694,10 @@ class FittedOrbit:
         s2 = float(np.sum(self._res.fun**2)) / dof
         return 1.0 / math.sqrt(s2) if 0.0 < s2 < 1.0 else 1.0
 
-    def _compute_state_cov(self):
-        # The state covariance is the top-left 6x6 block of the FULL inverse: with a
-        # nongrav model that correctly MARGINALISES over the out-gassing parameters
-        # (it is not the inverse of the 6x6 state block alone). k=0 -> the whole matrix.
-        return self._param_inverse()[:6, :6]
-
     def parameter_covariance(self):
         """The FULL solved-parameter covariance, in PHYSICAL units, with its axis names.
 
-        `_compute_state_cov` keeps only the top-left 6x6 (the state, marginalised over the
+        The state covariance keeps only the top-left 6x6 (the state, marginalised over the
         out-gassing); this is the SAME inverse uncut -- the six cartesian state components
         followed by the model's free A coefficients in fit order. The LM carries those
         coefficients in `nongrav.MODELS[model]["scale"]` units, so their rows and columns
@@ -7530,10 +7738,6 @@ class FittedOrbit:
             G[:, k] = dvec / (2*h)
         return G
 
-    def _compute_elem_cov(self):
-        G = self._elem_jacobian()
-        return G @ self._state_cov @ G.T
-
     # --- elements + sigmas ----------------------------------------------
     def elements(self):
         """The osculating heliocentric elements at the epoch (:meth:`epoch_jd`, TDB).
@@ -7555,7 +7759,9 @@ class FittedOrbit:
     def element_sigmas(self):
         """The 1-sigma uncertainty of each of :meth:`elements`, from the linear covariance.
 
-        The covariance is scaled by the fit's own residuals but never shrunk by them. Where
+        The covariance is scaled by the fit's own residuals but never shrunk by them, and
+        delivered with the observation errors loosened where rejections or comet astrometry
+        show them understated (:meth:`covariance_matrix`). Where
         the orbit is poorly constrained the linear sigma can be badly wrong: see
         :meth:`determinacy`, :meth:`element_ranges` and :meth:`monte_carlo_uncertainty`.
 
@@ -7621,7 +7827,11 @@ class FittedOrbit:
         except Exception:
             return None
     def covariance_matrix(self, frame="elements"):
-        """The linear covariance of the fit.
+        """The linear covariance of the fit, as delivered: computed from observation errors
+        loosened where the data show them understated -- every sigma scaled by the factor the
+        rejected fraction implies, and a coma photocentre term for comets (see
+        :mod:`pyroorb.delivered`). Never smaller than the fit's own covariance; the orbit and the
+        residuals are the fit's.
 
         Parameters
         ----------
@@ -8065,7 +8275,7 @@ class FittedOrbit:
         Each optical observation supplies two rows (RA, Dec), so a plain 6-element fit is
         exactly determined at n=3 (dof 0) -- the same arithmetic find_orb uses
         (``n_included_observations * 2 - n_params``, orb_func.cpp). At dof <= 0 the residuals
-        vanish identically and there is no scale to estimate: `_compute_state_cov` clamps its
+        vanish identically and there is no scale to estimate: `_fit_param_inverse` clamps its
         divisor to 1 so nothing raises, but the sigmas it then reports are arbitrary, not
         measured. Reported (never refused) so the UI can say so -- see the zero-dof banner."""
         return self.n_resids() - self.n_free_params()

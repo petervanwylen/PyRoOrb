@@ -62,6 +62,7 @@ it (:func:`_accepted`: a materially degraded seed, a caution on a confirmed
 :func:`_lone_night`).
 """
 
+from pyroorb.delivered import fit_covariance
 import math
 import time
 import traceback
@@ -477,6 +478,9 @@ class SearchContext:
     # each such tracklet's lines as swept, keyed by its id set: what _vouch
     # restores when it accepts a tracklet the clip had cut down
     swept_lines: dict = field(default_factory=dict)
+    # one_opp_chimera_pass's answer per (linkage, added tracklets): it fits the
+    # arc, and recursion and repairs judge the same linkage more than once
+    chimera_pass_cache: dict = field(default_factory=dict)
     # the DEPTH-0 sweep's two best-ranked candidates, recorded before any
     # trial: [{"ids", "ml_p", "tag"}, ...], None if fewer than two.  A linkage
     # of exactly these two is confirmed-pair evidence (_confirm_top_pair path
@@ -504,6 +508,9 @@ class SearchContext:
     # why the one-night show last declined a night that DID link, printed by
     # the rejection ledger instead of "without progress"; None = not asked
     show_refusal: str | None = None
+    # the terminal fan now running starts from a take its vet already LINKED
+    # (ItfConfig.one_variant_fan)
+    fan_from_linked: bool = False
     # the one-night show's P(match) readings for its last trial:
     # {"best_in_field", "this_candidate", "floor"} -- the gate reads the first,
     # the reader is looking at the second
@@ -2115,6 +2122,7 @@ def _terminal_fan(ctx, trial, obs_out, latest, held, depth):
             trc.head(f"<<< depth {depth}'s reviewable terminal is still at "
                      f"U {trial.U:.2f} (>= {cfg.variant_corridor_U:g}) -> "
                      f"scanning the LOV fan from it")
+        ctx.fan_from_linked = latest.verdict is SearchVerdict.LINKED
         try:
             fanned = _variant_scan(ctx, trial, trial.used, 0, depth + 1, obs_out)
         except Exception as e:                                   # noqa: BLE001
@@ -2124,6 +2132,8 @@ def _terminal_fan(ctx, trial, obs_out, latest, held, depth):
                 trc.warn("; ".join(
                     traceback.format_exc().strip().splitlines()[-3:]))
             fanned = None
+        finally:
+            ctx.fan_from_linked = False
         if fanned is not None and fanned.verdict is SearchVerdict.LINKED:
             return fanned
     _release_held(ctx, held, latest)
@@ -2855,6 +2865,7 @@ class Assessment:
     seed: object = None       # the SeedCheck
     vouched: dict = field(default_factory=dict)   # tracklets its repair vouched for
     dropped: frozenset = frozenset()  # the seed night its repair dropped
+    chimera_cleared: bool = False     # one opposition, passed by the chimera rule
 
     @property
     def consistent(self):
@@ -2897,11 +2908,25 @@ def _assess(ctx, trial, combined, obs_out, prior_linkage_used, trial_meta=None,
     quality_ok, notes = _accept_quality_ok(ctx, trial, obs_out,
                                            prior_linkage_used, detail=detail,
                                            vouched=vouched, dropped=dropped)
+    gains = trial.used > ctx.pub.used and trial.count > ctx.pub.count
+    chimera_cleared = False
+    # the chimera pass fits the arc, so it is asked last: only of a consistent
+    # one-opposition linkage that the profile alone refuses
+    if (gains and quality_ok and profile.grade is OppProfileGrade.ONE
+            and not _opp_profile_clause(ctx.cfg, trial, ok, ctx.initial_opp_profile)):
+        key = (combined, obs_out)
+        if key not in ctx.chimera_pass_cache:
+            ctx.chimera_pass_cache[key] = one_opp_chimera_pass(
+                ctx.cfg, combined, obs_out, ctx.obscodes)
+        chimera_cleared, why = ctx.chimera_pass_cache[key]
+        ok = ok or chimera_cleared
+        if not chimera_cleared:
+            notes = list(notes) + [f"one-opposition chimera pass refused: {why}"]
     return Assessment(
         trial=trial, combined=combined, obs_out=obs_out, profile=profile,
         spans=spans, profile_ok=ok, confirmed=confirmed,
-        gains=trial.used > ctx.pub.used and trial.count > ctx.pub.count,
-        quality_ok=quality_ok, notes=notes,
+        chimera_cleared=chimera_cleared,
+        gains=gains, quality_ok=quality_ok, notes=notes,
         bad_tracklets=detail.get("bad_tracklets") or [],
         other_fail=bool(detail.get("other_fail")), same_opp=same_opp,
         fails=detail.get("fails") or [], n_groups=detail.get("n_groups", 0),
@@ -2920,6 +2945,8 @@ def _trace_assessment(ctx, a, head="vetting"):
     trc.cont(f"opps {ctx.initial_opp_profile} -> {a.profile}, spans {a.spans}, "
              f"opposition profile  {'ok' if a.profile_ok else 'FAIL'}"
              + (" (confirmed 1.75 -> 3)" if a.confirmed else "")
+             + (" (one opposition, cleared by the chimera rule)"
+                if a.chimera_cleared else "")
              + (" (waived: NEO -- a proposed link for the MPC recovery page)"
                 if not a.profile_ok and _neo_orbit_waiver(ctx.cfg, trial)
                 else ""))
@@ -3487,7 +3514,7 @@ def _opp_profile_clause(cfg, trial, opp_profile_ok, initial_opp_profile):
 
 
 def opp_profile_acceptable(cfg, combined, trial, *, pub_arclength_days, pub_ids,
-                     initial_opp_profile):
+                     initial_opp_profile, obscodes=None):
     """``(ok, why)`` -- THE night/opposition acceptance question, ctx-free.
 
     The search asks it via :meth:`Assessment.accepts_profile`; the web UI asks
@@ -3501,6 +3528,14 @@ def opp_profile_acceptable(cfg, combined, trial, *, pub_arclength_days, pub_ids,
                                        pub_ids=pub_ids)
     if _opp_profile_clause(cfg, trial, opp_profile_ok, initial_opp_profile):
         return True, ""
+    # the search's last way through for one opposition (see _assess), asked of
+    # the live set when the caller can supply the station table
+    if obscodes is not None and opps.grade is OppProfileGrade.ONE:
+        added = "".join(l + "\n" for l in combined.splitlines()
+                        if l.strip() and obs_unique_id(l) not in pub_ids)
+        passed, _why = one_opp_chimera_pass(cfg, combined, added, obscodes)
+        if passed:
+            return True, ""
     return False, (f"opposition profile not submittable: "
                    f"{opps:g} opposition(s), {nights} night(s)")
 
@@ -3551,8 +3586,45 @@ def opp_profile_gate(cfg, combined, trial, *, pub_arclength_days, pub_ids):
             and grade is OppProfileGrade.ONE)
         or (grade is OppProfileGrade.ONE and pub_in_output
             and (arclength < 22 or arclength < 2 * pub_arclength))
+        or (grade is OppProfileGrade.ONE
+            and cal_nights >= cfg.one_opp_clear_nights)
     ))
     return trial_opp_profile, curr_spans, opp_profile_ok
+
+
+def one_opp_chimera_pass(cfg, combined, unit_text, obscodes):
+    """``(passed, why)`` -- the last way through the opposition profile for a
+    ONE-opposition linkage the span and night clauses refused: the chimera rule
+    clears it.  Asked only after the cheaper clauses fail (it fits the arc).
+
+    Passed when the linkage has 3+ nights, every link scorer that can score it
+    gives a verdict, at least one does, and none objects; at 3 nights the 2-3
+    night chimera guard (its arc caps and a relaxed leave-out of every tracklet
+    in ``unit_text``) must confirm it as well.  A scorer that raised, would not
+    load or could not score the arc never clears a linkage: silence is not a
+    verdict.  ``why`` says what refused it (empty when passed)."""
+    if not cfg.one_opp_chimera_pass:
+        return False, "chimera pass disabled"
+    from . import linkscore, srsearch
+    nights, _arc = srsearch.linkage_shape(combined)
+    if nights < 3:
+        return False, f"{nights} night(s): the chimera pass needs 3+"
+    if nights == 3:
+        try:
+            ok, why = srsearch.chimera_guard(combined, unit_text, obscodes)
+        except Exception as ex:                              # noqa: BLE001 -- no verdict
+            return False, f"the 2-3 night chimera guard could not run ({type(ex).__name__})"
+        if not ok:
+            return False, f"the 2-3 night chimera guard: {why}"
+    verdicts = []
+    objections, failed = linkscore.judge(combined, obscodes, verdicts=verdicts)
+    if failed:
+        return False, "; ".join(failed)
+    if objections:
+        return False, "; ".join(objections)
+    if not verdicts:
+        return False, "no link scorer could score this linkage"
+    return True, ""
 
 
 def _reduced_submittable(ctx, trial, reduced_combined, reduced_out):
@@ -4298,6 +4370,42 @@ def _scored_field(tracklets_all):
                   key=lambda t: -t["ml_p"])
 
 
+def _new_redchi2(fit, astrometry):
+    """Reduced chi2 (per axis-dof) of ``astrometry``'s own obs under ``fit`` --
+    rejected obs at their full residual, station-floored sigmas: the same
+    measure the one-night show reports for the night it takes, so a winner and
+    its rivals are compared in one currency.  ``inf`` when none can be scored."""
+    chi2, n = subset_chi2(fit, obs_ids(astrometry or ""), station_floor=True,
+                          included_only=False)
+    return chi2 / (2 * n) if n else float("inf")
+
+
+def _finite3(v):
+    """``v`` rounded to 3 places, or None when it is None or not finite."""
+    return round(v, 3) if v is not None and math.isfinite(v) else None
+
+
+def _chi2_standout(cfg, winner_ml, winner_redchi2, rival_count):
+    """Is the taken night a standout despite the rivals that also link?
+    (``show_chi2_standout_*``.)  Returns the evidence dict, or None."""
+    if winner_ml is None or winner_ml < cfg.show_chi2_standout_min_ml:
+        return None
+    linkers = [r for r in rival_count["rivals"] if r.get("links")]
+    others = [r.get("new_redchi2") for r in linkers]
+    # every linker must be measured: one we could not score might be the
+    # better fit, and "unmeasured" is never evidence of standing out
+    if not others or any(c is None for c in others):
+        return None
+    nearest = min(others)
+    if winner_redchi2 * cfg.show_chi2_standout_margin > nearest:
+        return None
+    return {"winner_ml_p": round(winner_ml, 4),
+            "winner_redchi2": round(winner_redchi2, 3),
+            "nearest_rival_redchi2": round(nearest, 3),
+            "ratio": (round(nearest / winner_redchi2, 1) if winner_redchi2 > 0
+                      else None)}
+
+
 def _rival_fit(ctx, rv, seed_lvl, seed_keep, name=""):
     """Fit rival ``rv`` against the BARE SEED -- an alternative to the winner,
     not an addition to it -- and judge it by the trial queue's own take
@@ -4473,6 +4581,10 @@ def count_linking_rivals(ctx, trial_meta, tracklets_all, n_top):
                     "rms": round(float(tr.rms), 4) if tr.ok else None,
                     "used": tr.used if tr.ok else None,
                     "count": tr.count if tr.ok else None,
+                    # its own night's fit, in the winner's currency
+                    # (show_chi2_standout_*): only a linker's is compared
+                    "new_redchi2": _finite3(_new_redchi2(tr.fit, rv["astrometry"])
+                                            if links and tr.ok else None),
                     "seconds": round(secs, 3)})
     return {"k": n_top, "n_tested": tested, "n_fitted": fitted,
             "n_linking": linkers, "rivals": out,
@@ -4791,6 +4903,26 @@ def _variant_scan(ctx, eph_trial, prior_linkage_used, extrawidth, depth,
     if not pervar:
         return None
     t_gen = time.perf_counter() - _t
+    if (fan is None and len(pervar) == 1 and abs(float(pervar[0][0])) < 1e-9
+            and getattr(cfg, "one_variant_fan", "always") == "linked"
+            and getattr(ctx, "fan_from_linked", False)):
+        # Collapsed fan from a take already LINKED: no variant leaves the
+        # nominal's box anywhere, so it would re-sweep the orbit the linear
+        # pass just searched (see ItfConfig.one_variant_fan).  Skipped before
+        # the union sweep it costs.
+        _note_setup(ctx, t_gen)
+        ctx.telemetry["one_variant_fan_skipped"] = (
+            ctx.telemetry.get("one_variant_fan_skipped", 0) + 1)
+        trc = _ctx_tracer(ctx)
+        if trc.enabled:
+            trc.head(f"[depth {depth}] variant corridor: every LOV variant "
+                     f"(+-{cfg.variant_n_sigma:g} sigma) stays within "
+                     f"{cfg.variant_width_deg:g} deg of the nominal, and the take "
+                     f"is already LINKED -- skipped ({t_gen:.1f}s to find out)")
+        out = ItfSearchResult(telemetry=ctx.telemetry)
+        out.reason = ("the LOV fan collapsed to the nominal orbit of a take "
+                      "already linked")
+        return out
     # LOV offset k -> that variant's state.  Read with .get: the float key only
     # happens to come back bit-identical, and a miss must cost the SCREEN (cold
     # fit), not the SCAN.
@@ -5024,7 +5156,10 @@ def _variant_scan(ctx, eph_trial, prior_linkage_used, extrawidth, depth,
                 ctx.telemetry["kfine"] = _lov_report
                 say(f"nothing linked -- LOV refinement ({time.perf_counter() - _tk:.1f}s): "
                     f"{_lov_report['n_seen']} candidates measured over the cached "
-                    f"sweep, {_lov_report['n_kept']} within "
+                    f"sweep"
+                    + (f" ({_lov_report['n_unplaced']} off the prepared grid, left "
+                       f"unmeasured)" if _lov_report["n_unplaced"] else "")
+                    + f", {_lov_report['n_kept']} within "
                     f"{cfg.lov_refine_resid_max:.0f}\" of the LOV curve; "
                     + (", ".join(f"LOV offset {c['k']:+.3f}: {c['n_nights']} nights, "
                                  f"median {c['resid']:.0f}\""
@@ -5473,10 +5608,7 @@ def _show_lone_night(ctx, result, a, x, trial_meta, depth, tracklets_all):
             f"the {cfg.show_min_ml_p_abs:g} floor this report requires")
     # What the reviewer is told about the fit: the new night against its own
     # noise (rejected obs at full residual), and what the seed did.
-    new_ids = obs_ids(obs_out)
-    chi2_new, n_new = subset_chi2(trial.fit, new_ids, station_floor=True,
-                                  included_only=False)
-    red_chi2_new = chi2_new / (2 * n_new) if n_new else float("inf")
+    red_chi2_new = _new_redchi2(trial.fit, obs_out)
     seed = SeedPreservation(ctx, trial)
     seed_pre_rms = _seed_pre_rms(ctx)
     seed_post_rms, n_seed_rms = subset_rms(trial.fit, ctx.pub_ids)
@@ -5506,6 +5638,7 @@ def _show_lone_night(ctx, result, a, x, trial_meta, depth, tracklets_all):
     # ...and HOW MANY fit, when clause 3 could not say (count_linking_rivals;
     # off unless a surface sets show_n_rivals: it costs k trial fits)
     rival_count = None
+    standout = None
     if not sole_standout and cfg.show_n_rivals:
         rival_count = count_linking_rivals(ctx, trial_meta, tracklets_all,
                                            cfg.show_n_rivals)
@@ -5517,6 +5650,17 @@ def _show_lone_night(ctx, result, a, x, trial_meta, depth, tracklets_all):
                       f"({rival_count['seconds']:.1f}s, {rival_count['n_fitted']} "
                       f"fit(s)) -- cap {cfg.show_rival_count_max_linkers}")
         if n_link >= cfg.show_rival_count_max_linkers:
+            standout = _chi2_standout(cfg, winner_ml, red_chi2_new, rival_count)
+            if standout is not None:
+                exhaust = {**exhaust, "chi2_standout": standout}
+                if trc.enabled:
+                    trc.story(f"one-night show: {n_link} rivals link, but this "
+                              f"one is a standout -- P {winner_ml:.3f}, new-night "
+                              f"red chi2 {red_chi2_new:.2f} vs nearest linking "
+                              f"rival {standout['nearest_rival_redchi2']:.2f} "
+                              f"(margin {cfg.show_chi2_standout_margin:g}x) -- "
+                              f"shown anyway")
+        if n_link >= cfg.show_rival_count_max_linkers and standout is None:
             ctx.log(f"one-night show suppressed: {n_link} rival tracklets fit "
                     f"this orbit as well as the one taken")
             # HOW MANY fit, that it is a FLOOR, and WHAT WOULD SETTLE IT
@@ -5571,6 +5715,13 @@ def _show_lone_night(ctx, result, a, x, trial_meta, depth, tracklets_all):
                    + (f"{rival_count['n_linking']} also link"
                       if rival_count["n_linking"] else "none link")
                    + ".")
+        if standout is not None:
+            counted += (f" It is still shown because it stands out from them: "
+                        f"P(match) {standout['winner_ml_p']:.3f}, and its own "
+                        f"observations fit at reduced chi-square "
+                        f"{standout['winner_redchi2']:.2f} against "
+                        f"{standout['nearest_rival_redchi2']:.2f} for the "
+                        f"best-fitting of the others.")
         result.warnings.append(
             "This is not necessarily the only match. It may be one of several "
             "potentially-compatible tracklets -- treat it as a lead to verify, "
@@ -6189,6 +6340,7 @@ class ItfDbUnreachable(RuntimeError):
     """The live SBN database could not be reached / authenticated."""
 
 
+@fit_covariance
 def itf_search_live(designations=None, *, seed_obs80=None, primary_desigs=None,
                     seed_obs=None, seed_records=None, cfg=None,
                     max_uncert_deg=None,
@@ -6224,6 +6376,7 @@ def itf_search_live(designations=None, *, seed_obs80=None, primary_desigs=None,
             pass
 
 
+@fit_covariance
 def itf_search(source, designations=None, *, seed_obs80=None,
                primary_desigs=None, seed_obs=None, seed_records=None,
                cfg=None, obscodes=None,

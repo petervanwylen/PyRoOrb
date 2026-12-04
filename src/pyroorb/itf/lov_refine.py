@@ -143,6 +143,7 @@ class LovRefineProfile:
         self._cols = {}                 # variant k -> node columns near it
         self.t_refit = self.t_prop = 0.0
         self.n_failed = 0
+        self.n_unplaced = 0             # candidates outside the prepared grid
 
     # -- build ---------------------------------------------------------------
     def set_origin(self, jd_lo):
@@ -160,13 +161,28 @@ class LovRefineProfile:
         known before the sweep and the candidates are not, which is what lets
         the whole propagation happen up front -- while there is still memory
         for it -- and the streaming measurement allocate nothing per candidate.
+
+        One cell of margin on EACH side: a window retrieves a tracklet by its
+        feature epoch, so the tracklet's first or last detection can sit just
+        outside the window's own span.  Where the next window is missing (a mag
+        or width gate dropped it) that endpoint's cell was never prepared, and
+        2025 NS588's fan lost every batch holding such a candidate (KeyError on
+        the cell index, four batches a search).
         """
         out = set()
         for w in windows:
             a = self.cell_of(_jd(w.unix_start))
             b = self.cell_of(_jd(w.unix_end))
-            out.update(range(a, b + 2))
+            out.update(range(a - 1, b + 3))
         return out
+
+    def placeable(self, jd):
+        """Boolean mask: can each epoch be interpolated (its cell and the
+        Hermite partner both prepared)?"""
+        cell = np.floor((np.asarray(jd, float) - self._g0)
+                        / float(self.cfg.lov_refine_grid_days)).astype(np.int64)
+        return np.fromiter((int(c) in self._slot and int(c) + 1 in self._slot
+                            for c in cell), bool, len(cell))
 
     def prepare(self, cells):
         """Re-correct the node grid and propagate it over ``cells``.
@@ -294,8 +310,14 @@ class LovRefineProfile:
         Robs = np.asarray(observer_positions_batch(jds, stns, obscodes))
 
         out = [(float("nan"), float("inf"))] * len(items)
+        # A candidate whose endpoints fall outside the prepared grid is left
+        # unmeasured (nan, inf) -- never allowed to fail the batch it rides in.
+        ok = self.placeable(jds)
         by_lov_sigma = {}
         for idx, it in enumerate(items):
+            if not (ok[2 * idx] and ok[2 * idx + 1]):
+                self.n_unplaced += 1
+                continue
             by_lov_sigma.setdefault(float(it[0]), []).append(idx)
         for k, idxs in by_lov_sigma.items():
             cols = self._cols.get(k)
@@ -667,6 +689,9 @@ class StreamingLovRefine:
                         if self.fine.lov_sigmas is not None else 0),
             "step": round(self.fine.step, 6) if self.fine.step else None,
             "n_seen": self.n_seen,
+            # of those, the ones the prepared grid could not place: left
+            # unmeasured (measure()), so they never compete for a refined take
+            "n_unplaced": int(self.fine.n_unplaced),
             "n_kept": len(self._kept),
             "t_refit": round(self.fine.t_refit, 2),
             "t_prop": round(self.fine.t_prop, 2),

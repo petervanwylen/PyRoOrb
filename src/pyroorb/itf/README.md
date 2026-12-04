@@ -311,6 +311,15 @@ with the pushdown on and off: identical candidate sets, both sweep modes.
    send a person to the archives, and that is the surface where the price buys
    something.  The cut rests on one crowded object — a rare-event flag, not a
    calibrated threshold.
+   **A standout is shown past the cut** (owner rule 2026-11-30, 2014 WB619):
+   when the taken night's own P ≥ `show_chi2_standout_min_ml` (0.95) AND its
+   new-night reduced χ² is ≥ `show_chi2_standout_margin` (2×) tighter than the
+   best of the rivals that also link (every linker measured, or no exemption),
+   it is shown with the count and both χ² on the banner
+   (`vetting.exhaustion.chi2_standout`).  "Several link" is not "several fit
+   equally": WB619's P10IP4l fitted at 0.16 against 1.85 / 2.88, while
+   702590's crowd fitted alike — and no wrong show in the 08-19 study had
+   P ≥ 0.95, so this reopens nothing it closed (nor was it exercised there).
    **A foreclosed show says so UP FRONT** (`_note_show_floor`).  A 1-opposition
    seed's likeliest find is a lone new night, and only the show can report one
    — so when the whole depth-0 linear field scores under `show_min_ml_p_abs`,

@@ -117,7 +117,7 @@
   // short-arc object is actually wanted for.
   // app.js's ELEM_SYM is a top-level `const`, which is NOT a window property in a classic
   // script -- so the two Greek symbols are repeated here rather than reached for and missed.
-  const SYM = { asc_node: "\u03a9", arg_per: "\u03c9" };
+  const SYM = { asc_node: "\u03a9", arg_per: "\u03c9", Tp: "T<sub>p</sub>" };
 
   const ORBIT_EXPORTS = ["mpec", "elements", "mpcorb", "sof", "state", "covar"];
   window.applyOrbitSuppression = function (p) {

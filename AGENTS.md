@@ -122,10 +122,17 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 - **Memory**: `sweep_min_free_mb` 1000 scaled by `memory.sweep_floor_mb`; concurrent
   searches derived in `web/capacity.py` (`PYROORB_ITF_MAX_RUNNING`); slots released by
   worker liveness (`_itf_reap`). Capacity messages never join `warnings`.
+- **One opposition passes the profile on spans, then nights, then the chimera rule**
+  (`search.opp_profile_gate`, `ItfConfig.one_opp_clear_nights` 5 calendar nights;
+  `search.one_opp_chimera_pass`, asked last and only of a consistent linkage the profile alone
+  refuses, also by the web re-judge): a check that cannot run or cannot score never clears.
+  Measured: admitted 1 of 45 published mislinkages and 34 of 370 random one-opposition arcs the
+  old clauses refused; on real ITF links the night count is no chimera evidence.
 - **Corridor cap `max_uncert_deg` 40 deg** (measured; was an arbitrary 19.44); the carry pool ranks a re-swept tracklet by its fresh score (`_carried_pool`).
 - **A seed at U >= 9 scans the population's orbit first** (`lov_variants.prior_variant`, `popprior.lov_weights`): one variant before the fan's union sweep; a link ends the search, a possible is kept against the fan's result, and the fan otherwise runs as it would have.
 - **Flat field** (`search.flat_field`: best likely P < 0.15, linear corridor): 30 singles and barren-take backtracking at ANY depth, not only depth 0. A take reached by resuming after a barren one never restarts the no-progress clock (`TrialQueue.resumed`).
 - **Terminal LOV fan** (`ItfConfig.terminal_fan`): a linear recursion ending on an orbit still at U >= `variant_corridor_U` scans the LOV fan from it, once per search, only from a take the vet calls reviewable (`_terminal_fan_due`), never inside a variant round (`SearchContext.terminal_fan_done`). A link the take's vet accepts is transmitted only if the fan does not supersede it (`_release_held`).
+- **A collapsed terminal fan from a LINKED take CAN be skipped** (`ItfConfig.one_variant_fan="linked"`, `SearchContext.fan_from_linked`; default "always", every collapsed fan runs): measured, those from a LINKED take changed no verdict in 210 but added 3 tracklets, and no tracklet may be lost.
 - **A single tracklet seeds the ITF by statistical ranging** (`itf/srsearch.py`, `sr_search`): seed + candidate attributable = a 2-dof test over a bound (log rho, rhodot) family, the seed's attributable from ONE night even when a short arc has two or three (`srsearch.seed_night`: a line through two nights missed by 2-40" under a 0.2"/day sigma and screened every true tracklet out; the other nights are judged by the engine fits, which pardon only what a 2+-night seed's own fit rejects, `srsearch._passes`); ranked with a vagueness term (a two-observation tracklet's loose rate fits anything) and a capped population prior (where to look only); a pair is accepted in RANKING order, never by lowest engine chi2/dof (6-8 obs vs 6 parameters fit anything), a triplet only at 6-dof chi2 <= `trip_chi2_max`; a proposal holding the seed's own detections is never fitted (`search.own_lines`, as the regular search's `own_detections`). It runs only when the seed fixes no distance (`srsearch.needs_sr`: one night, or a seed whose own fit `constraint.assess` calls unconstrained, at any length; a seed past `ROUTE_MAX_FIT_ARC_DAYS` is not fitted): on 80 real short seeds 49 already fixed one, and there the regular search linked 48/1/0 (correct/wrong/none) against SR's 43/2/4. Its link is a hypothesis: `sr_then_itf` hands it to the full ITF search (`sr_then_apparition`, bounded to the seed's apparition, is the NEOCP monitor's first step only), where the link rides in the SEED unjudged -- a sender must judge it: the web submits a find meeting the ITF-to-ITF minimums (`srsearch.itfitf_check` = `mpcrules.check`). ONE chimera rule, by night count, warns on every linkage the ITF shows (`srsearch.chimera_warnings`, attached by the regular search to each answer, `search._attach_chimera_warnings`, and by the single-tracklet find, `chimera_warnings_short_seed`, ONCE -- the search it seeds attaches none, `itf_search(chimera_check=False)`): 1-2 nights the 2-3 night chimera guard (arc caps 2 nights <= 4 d / 3 nights <= 15 d + a relaxed leave-out on every judged tracklet -- the seed's own included for a single-tracklet find, the added ones for a regular result), 3 nights the guard AND the link scorers, 4+ nights the link scorers alone (`itf/linkscore.py`: optional judges found like web add-ons; a guard or scorer that cannot run, or a chimera check that fails, never objects but has not confirmed: a `srsearch.CHECK_NOT_RUN` warning on every surface, which a sender trusting links by default need not count, `srsearch.not_run`; the single-tracklet find's link at 4+ nights, which no search gate judged, when no scorer can score it is `srsearch.UNJUDGED`, a not-run warning -- never the guard). Measured on 95 hand-offs: at 4+ nights the guard kept 27/44 true linkages for one chimera the search's own gates let through. A chimera warning is a warning only: shown, acknowledged before a person submits, blocking only where any warning already blocks.
 - Faint cut `ItfConfig.mag_limit` 23.5 (`--mag-limit`/`--thorough`); UI fetches defaults
   from `/api/itf_defaults`, never hard-codes them. The DEFAULT is deepened per object to
@@ -135,9 +142,22 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 ## Engine invariants (one line each)
 - **RMS is PER-AXIS everywhere** (find_orb/MPC/JPL convention). Per-obs only inside
   `itf.fitter.subset_rms`; convert with `itf.fitter.per_axis` at any display boundary.
-- **Covariance `s2` floored at 1** (`FittedOrbit._param_inverse`): a fit's residuals may
+- **Covariance `s2` floored at 1** (`FittedOrbit._fit_param_inverse`): a fit's residuals may
   scale σ up, never down (chi2/dof ≈ 0.15–0.2 by construction).
   High-U gates were shifted for it; study-backed gates re-derived, not shifted.
+- **The delivered uncertainty loosens the observation errors, never the orbit** (`delivered.py`,
+  `FittedOrbit._param_inverse`): every sigma x T/sqrt(2 ln 1/f) (f the rejected fraction, T the
+  rejection limit 3.3; 1 at or below chance; f is the automatic fit's, kept by every re-solve
+  on chosen observations -- `refit` and the web's interactive steps,
+  `delivered.keep_rejection_counts`) and, for a comet designation or an orbit with T_J < 2 or
+  e >= 1, a photocentre term 0.49/0.41/0.32" by q (< 2, 2-4, > 4 au) in quadrature.
+  Measured on 1259 short arcs against later orbits: arcs with rejections 81% -> 91% inside the 95%
+  region, comets with rejections 67% -> 94%; reclaiming rejected obs at the loosened sigmas made
+  orbits worse (not done). Never smaller than the fit's covariance (added observation variance);
+  orbit, weights, rejection and residuals unchanged. Every accessor (sigmas, U, ephemeris
+  ellipse, MC/LOV, exports) reports it; the fitting pipeline and every gate calibrated on the
+  fit's own covariance run under `delivered.fit_covariance` (determinacy, ITF, mislink, hazard,
+  popprior, identscan, Rubin finds, constrained/nongrav refits).
 - **NEOCP object = one object** (`ades.fetch_combined_neocp`): trkSub-only rows relabelled
   to the requested id; submitter trkSub kept on `o["trksub"]`.
 - **Obs fetch falls back to the SBN replica** (`sbn_obs.py`) when the MPC API returns
@@ -271,6 +291,14 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   A comet delivery with |A3| > 3 |A1| (`nongrav.comet_ratio_warning`,
   `COMET_A3_A1_ADVISORY_RATIO`; no published JPL comet solution exceeds it) carries an advisory
   that the fitted ratio is not trusted -- information only, never a selection rule.
+- **A discovered nongrav orbit is polished once it is finished** (`fit_object.polish_nongrav_delivery`,
+  end of `discover_nongrav_after_field`; `PYROORB_NG_POLISH=0` off): the same model on the same
+  obs, full-budget LM rounds from its own result, a second epoch (the median included obs) when
+  the last round still gains, kept only when lower; past `NONGRAV_BIC_MARGIN` a comet's rung is
+  asked again against converged neighbours. Radar orbits are left alone. Only the FINISHED orbit:
+  a re-seed loop on refits inside discovery made two objects worse. Of 48 measured, two had
+  stopped short (43P comet3 at 7931 -> comet2 at 5938, JPL's model; 2007 XB23 57 -> 31); the
+  other 46 unchanged; +2.4% CPU.
 - **A sub-model floor compares one evaluation path** (`_floor_sub_models`): a richer trial's
   restricted orbit against the sub-model's own solution, never against the delivered chi2 (the two
   integrations differ by 0.04-0.4% on 2008 NA, which broke the nesting of the records).
@@ -314,6 +342,11 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 - **`/memory` totals are summed in bytes and rounded once** (`tables_gross_mb`, `tables_combined_mb`, `overlap_mb`); summing per-table rounded figures drifts by 0.005 MB per table.
 - **Optional web features are add-ons** (`web/addons.py`): routes, pages, menu links and
   start hooks registered at start-up; the server names none of them.
+- **A multi-opposition orbit is shown at today's epoch** (`engine_api.display_fit`: 0h of the
+  current date, elements panel and orbit exports): its fit epoch sits inside the arc, decades
+  back for a long one. One opposition keeps its in-arc epoch (best-determined elements; Tp the
+  passage nearest the observations); so do nongrav, planetocentric and undetermined orbits and an
+  epoch the user set (`epoch_chosen` on the ctx). The fit and every re-solve keep their own epoch.
 - **Fits go through the bounded pool** (`web/fitqueue.py`): single-flight by content,
   `restore` tokens (never a shared session), 180 s cooperative deadline
   (`deadline.py`, web-only, `DeadlineExceeded` is a `BaseException`). Every heavy endpoint

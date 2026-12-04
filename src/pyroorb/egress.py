@@ -616,7 +616,7 @@ def state_vector_document(fit):
 
     On a non-gravitational fit the covariance is the 6x6 block of the FULL
     inverse -- i.e. it already marginalises over the out-gassing parameters (see
-    FittedOrbit._compute_state_cov) -- so it is the right covariance for the six
+    FittedOrbit._fit_param_inverse) -- so it is the right covariance for the six
     even though the solved parameter vector is longer.
     """
     import numpy as np

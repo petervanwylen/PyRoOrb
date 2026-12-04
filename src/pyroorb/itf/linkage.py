@@ -56,6 +56,7 @@ sent.  The transport (GET with a JSON body) is what the proven pipeline used
 against this endpoint.
 """
 
+from pyroorb.delivered import fit_covariance
 import json
 import re
 
@@ -88,14 +89,14 @@ _SURVEY_RE = re.compile(r"^(PLS|T[123]S)\d{4}$")
 _NUM_COMET_RE = re.compile(r"^\d{4}[A-Z]$")
 
 # The MPC orbit-TYPE letters: C long-period, P periodic, D defunct, X uncertain,
-# A reclassified-asteroidal, I interstellar.  The same set as
-# ``obs_sources._COMET_TYPE_LETTERS`` / ``obs80._COMET_TYPES``.  Plus S, a NATURAL
+# A reclassified-asteroidal, I interstellar: ``packing.COMET_TYPES``.  Plus S, a NATURAL
 # SATELLITE provisional ('S/2021 J 7' packs 'SK21J070', the 'S' in column 5 exactly
 # where a comet keeps its type letter) -- no more a minor planet than a comet is, so
 # it takes the same refusal.
-_COMET_TYPE_LETTERS = "CPDXAIS"
+from pyroorb.packing import COMET_TYPES as _CT  # noqa: E402
+_COMET_TYPE_LETTERS = _CT + "S"
 # packed numbered comet, optional fragment slot: '0073P', '0073Pb'
-_PACKED_NUM_COMET_RE = re.compile(r"^\d{4}[CPDXAI][a-z]{0,2}$")
+_PACKED_NUM_COMET_RE = re.compile(r"^\d{4}[%s][a-z]{0,2}$" % _CT)
 # unpacked: '1P', '73P-B', '3I', 'C/2020 F3', 'P/2019 LD2', 'A/2017 U1', 'S/2021 J 7'
 _UNPACKED_COMET_RE = re.compile(r"^(\d+[CPDXAI](-[A-Za-z]{1,2})?|[CPDXAIS]/.+)$")
 
@@ -167,6 +168,10 @@ def line_designation(line):
     if prov:
         if is_packed_provisional(prov):
             return prov
+        # A provisional written out unpacked ('A910 TF', '1910 TF'): a trksub never
+        # holds a space, so this is the designation, in its packed form.
+        if " " in prov and is_packed_provisional(pack(prov) or ""):
+            return pack(prov)
         if num:
             raise ValueError(
                 "OBS80 line carries a permanent id in cols 1-5 (%r) alongside a "
@@ -416,6 +421,7 @@ def collect_ids(astrometry, trksubs=None):
     return designations, triples, neocp
 
 
+@fit_covariance
 def orbit_section(fit):
     """``(orbit, None)`` -- the MPC ``orbit`` block for ``fit`` -- or ``(None, why)``.
 

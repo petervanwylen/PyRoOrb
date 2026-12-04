@@ -83,11 +83,44 @@ def test_grid_cells_come_from_the_windows_and_bracket_them():
     day = 86400.0
     fine.set_origin(_jd(0.0))
     cells = fine.cells_for_windows([_Window(0.0, 10 * day)])
-    assert cells == {1, 2, 3, 4}          # 10 days spans 3 cells, +1 partner
-    # a window's own epochs must be interpolatable: cell and cell+1 both present
-    for w_sec in (0.0, 5 * day, 10 * day):
+    # 10 days spans cells 1..3; +1 Hermite partner, and one cell of margin
+    # either side for a tracklet whose detections run past its window
+    assert cells == {0, 1, 2, 3, 4, 5}
+    # a window's own epochs, and a day either side, must be interpolatable
+    for w_sec in (-day, 0.0, 5 * day, 10 * day, 11 * day):
         c = fine.cell_of(_jd(w_sec))
         assert c in cells and c + 1 in cells
+
+
+def test_a_candidate_off_the_prepared_grid_is_skipped_not_fatal():
+    """One stray endpoint used to raise KeyError and the caller dropped the
+    whole batch (2025 NS588: four batches of ~400 candidates a search)."""
+    import numpy as np
+    cfg = _cfg(lov_refine_grid_days=4.0)
+    fine = LovRefineProfile(_NoLovFit(), cfg, [0.0])
+    fine.set_origin(2451545.0)
+    fine._slot = {c: i for i, c in enumerate(range(10, 20))}
+    fine._cols = {0.0: np.array([0, 1, 2])}
+    inside = fine._g0 + 12 * 4.0 + 1.0
+    outside = fine._g0 + 40 * 4.0
+    assert list(fine.placeable([inside, outside])) == [True, False]
+
+    reached = []
+
+    def _never(jd, cols):
+        reached.append(jd)
+        raise AssertionError("an off-grid candidate reached the interpolation")
+    fine._states_at = _never
+    item = (0.0, (outside, "500", 0.0, 0.0), (outside + 0.1, "500", 0.0, 0.0))
+    import pyroorb.obs_sources as _os
+    orig = _os.observer_positions_batch
+    _os.observer_positions_batch = lambda jds, stns, oc: np.zeros((len(jds), 3))
+    try:
+        (k, resid), = fine.measure([item], None)
+    finally:
+        _os.observer_positions_batch = orig
+    assert math.isnan(k) and math.isinf(resid)
+    assert fine.n_unplaced == 1 and not reached
 
 
 def test_retention_is_bounded_by_config_not_by_the_field():
@@ -128,3 +161,18 @@ def test_a_profile_whose_rows_carry_no_position_forgoes_the_refinement():
     p = lov_profiles.profiles[tr["_ids"]]
     assert p.ends is None
     assert math.isinf(p.lov_refine_resid)
+
+
+def test_the_report_says_how_many_candidates_went_unmeasured():
+    """A candidate off the prepared grid is skipped, never silently: the count
+    rides in the report (``telemetry["kfine"]``) and the search's log line."""
+    s = StreamingLovRefine.__new__(StreamingLovRefine)
+    s.cfg = _cfg()
+    s._kept, s._nominal_hashes = [], set()
+    s.n_seen, s.t_measure, s.t_offer, s.n_windows = 7, 0.0, 0.0, 1
+    s.clusters = lambda: []
+    fine = LovRefineProfile(_NoLovFit(), s.cfg, [0.0])
+    fine.n_unplaced = 2
+    s.fine = fine
+    _prio, _rounds, report = s.rounds()
+    assert report["n_seen"] == 7 and report["n_unplaced"] == 2

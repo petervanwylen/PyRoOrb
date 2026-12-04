@@ -15,6 +15,7 @@ fast-mover splitting, 0/360-seam double windows, the geocentric parallax
 allowance) is ported from the proven notebook pipeline.
 """
 
+from pyroorb.delivered import fit_covariance
 import math
 from dataclasses import dataclass
 
@@ -128,6 +129,7 @@ def _sep_deg(a, b):
     return math.hypot(dra, b["dec"] - a["dec"])
 
 
+@fit_covariance
 def refine_fast_segments(fit, obscodes, cfg, nodes):
     """Re-sample the ephemeris FINELY wherever the object moves fast on the sky.
 
@@ -199,6 +201,7 @@ def refine_fast_segments(fit, obscodes, cfg, nodes):
     return dedup
 
 
+@fit_covariance
 def sweep_nodes(fit, obscodes, cfg, jd_start=None, jd_stop=None):
     """Geocentric ephemeris nodes for the corridor sweep.
 

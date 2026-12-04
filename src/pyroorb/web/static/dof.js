@@ -9,7 +9,7 @@
 // information about the fit's quality: at dof <= 0 the parameters can absorb every residual,
 // so a small rms says nothing about the orbit (it is whatever the solver stopped at, and an
 // exact solution exists), and the +/- sigmas the panel prints come from a covariance whose
-// variance factor had no scale to estimate (`_compute_state_cov` clamps the divisor to 1 so
+// variance factor had no scale to estimate (`_fit_param_inverse` clamps the divisor to 1 so
 // nothing raises). Just above zero the sigmas are real but rest on one or two spare rows.
 // Both are worth saying out loud next to an elements table.
 //

@@ -1168,7 +1168,7 @@ def _fetch_from_sbn(desig, obscodes, why):
     return one
 
 
-_COMET_TYPE_LETTERS = "CPDXIA"
+from pyroorb.packing import COMET_TYPES as _COMET_TYPE_LETTERS  # noqa: E402 -- one list
 
 
 def obs80_line_id(line):
@@ -1281,79 +1281,24 @@ def parse_obs(obs80_blob, obscodes, want_packed=None, radar_out=None):
     return obs
 
 
-# Base-62 high digit of a packed permanent number ('A0000' == 100000): any letter, since
-# the digits 0-9 are covered by the all-numeric case.
-_B62_HIGH = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-
 def _looks_packed(s):
-    """True when `s` has the SHAPE of an MPC packed designation, so handing it to the
-    unpacker is safe. This is a shape test, NOT a validity test -- `packing.unpack`
-    still decides, and returns None for a lookalike it can't read.
-
-    The point of the guard is the converse: a token that is ALREADY unpacked, or is a
-    survey/NEOCP temporary id, must never be run through the unpacker (an unguarded
-    unpack turns the comet fragment 'A3' into '103'). Three shapes qualify:
-
-      * a PROVISIONAL packing -- 7 chars opening with a century letter or the extended
-        marker ('K16UL0A', '_PO00Tq');
-      * a permanent NUMBER packing -- 5 chars, either all digits ('00433'), a base-62
-        high digit + 4 digits ('A0000' == 100000), or '~' + 4 base-62 digits ('~0000');
-      * a zero-padded / bare catalogue number of 5-8 digits ('00134340', '134340').
-
-    A packed designation never contains a space, so any token with one is already
-    unpacked and fails here immediately."""
-    if not s or " " in s:
-        return False
-    if len(s) == 7 and s[0] in "IJK_":
-        return True
-    if len(s) == 5 and (s.isdigit() or s[0] == "~"
-                        or (s[0] in _B62_HIGH and s[1:].isdigit())):
-        return True
-    return 5 <= len(s) <= 8 and s.isdigit()
+    """Shape test for a packed asteroid designation: ``packing.looks_packed``."""
+    from pyroorb import packing
+    return packing.looks_packed(s)
 
 
 def ensure_unpacked(desig):
-    """Return the UNPACKED MPC designation for `desig`, accepting EITHER form.
-
-    A packed designation ('K16UL0A', '_PO00Tq', '00433', 'D4340') is unpacked to its
-    readable form ('2016 UA210', '2025 OA694', '433', '134340'); an already-unpacked
-    designation -- or anything the unpacker can't parse -- is returned unchanged. This
-    is the central helper so every entry point (CLI, --pairs batches, the OBS80
-    per-obs designation) takes packed and unpacked designations interchangeably.
-
-    WHICH tokens are offered to the unpacker is `_looks_packed`'s call -- see there for
-    why the shape guard exists. It used to read `len(s) != 7 or s[0] not in "IJK_"`,
-    which excluded every packed NUMBER form: 'D4340' (Pluto) came back unchanged, so
-    guards.is_pluto could not recognise pasted Pluto astrometry, and OBS80-sourced
-    numbered objects carried a packed '00433' as their designation into MPCORB/SOF/the
-    identification JSON while their ADES twins carried '433'."""
-    s = str(desig).strip()
+    """Return the UNPACKED MPC designation for ``desig``, accepting EITHER form, so every
+    entry point (CLI, --pairs batches, the OBS80 per-obs designation) takes packed and
+    unpacked designations interchangeably.  The conversion is ``packing.unpack_any`` (every
+    form: numbers, provisionals, surveys, comets, satellites); an already-unpacked
+    designation, or anything it cannot read, is returned unchanged.  ('D4340' must come
+    back '134340' -- guards.is_pluto reads it -- and an OBS80 '00433' must become '433',
+    matching its ADES twin.)"""
     from pyroorb import packing
-    # Comet packings (`obs80_line_id`): 'CK26B030' -> 'C/2026 B3', '0073P' -> '73P'.
-    m = re.fullmatch(r"([%s])([IJK]\d\d[A-Z][0-9A-Za-z]\d[0-9a-z])" % _COMET_TYPE_LETTERS, s)
-    if m:
-        core = packing.unpack_comet(m.group(2)) or packing.unpack(m.group(2))
-        if core:
-            frag = m.group(2)[6]
-            return f"{m.group(1)}/{core}" + (f"-{frag.upper()}" if frag.islower() else "")
-    # Natural-satellite provisional (`obs80.pack_designation`): 'SK21J070' -> 'S/2021 J 7'.
-    m = re.fullmatch(r"S([IJK]\d\d[JSUN][0-9A-Za-z]\d0)", s)
-    if m:
-        core = packing.unpack_comet(m.group(1))
-        if core:
-            year, rest = core.split()
-            return f"S/{year} {rest[0]} {rest[1:]}"
-    m = re.fullmatch(r"(\d{4})([%s])([a-z]{0,2})" % _COMET_TYPE_LETTERS, s)
-    if m and int(m.group(1)):
-        return f"{int(m.group(1))}{m.group(2)}" + (f"-{m.group(3).upper()}" if m.group(3) else "")
-    if not _looks_packed(s):
-        return s
-    try:
-        native = packing.unpack(s)       # numbered/provisional/extended-'_' forms
-    except Exception:                    # malformed lookalike -> treat as already unpacked
-        return s
-    return native if native is not None else s     # unparseable -> return unchanged
+    s = str(desig).strip()
+    u = packing.unpack_any(s)
+    return u if u is not None else s
 
 
 def _unpack(packed):
