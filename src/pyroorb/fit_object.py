@@ -1647,7 +1647,8 @@ def _jackknife_stats(values, base, n_tracklets, attempted, rejected):
 
 
 def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
-                            tt, Rs, ra, dec, cosd, sra, sde, chi2_min, lin_sig=None):
+                            tt, Rs, ra, dec, cosd, sra, sde, chi2_min, lin_sig=None,
+                            dchi2=None):
     """PROFILE-LIKELIHOOD 1-sigma for each free non-gravitational coefficient -- the RATIONAL
     uncertainty the linear covariance s^2 (J^T J)^-1 fails to give when a coefficient is degenerate
     with the 6-state (a near-singular Jacobian reports a tiny symmetric sigma for a parameter that
@@ -1659,6 +1660,13 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
     profile, so we keep both sides; callers that want one number take max(w_lo, w_hi), the conservative
     symmetric sigma). Flagged unconstrained when chi^2 never rises by 1 on EITHER side within the
     search cap (a genuinely undetermined term). Physical and degeneracy-aware.
+
+    ``dchi2`` gives, per free axis, the chi^2 rise that is one sigma (default 1 each). chi^2 here is
+    summed over the ASSIGNED observation sigmas, so a rise of 1 is one sigma only when those sigmas
+    are the error model. When every observation variance is v times the assigned one, chi^2 under
+    that model is this chi^2 / v, with the same minimum and the same re-fits, and its rise of 1 is a
+    rise of v here: the caller passes the v its covariance assigns to the coefficient
+    (`FittedOrbit._nongrav_covariance_sigmas`).
 
     Cost: a handful of 6-state re-fits per axis (ASSIST), so it runs only on the DELIVERED / CLI /
     UI fit, never on the auto-discovery comparison trials (which keep the fast linear sigma)."""
@@ -1694,6 +1702,7 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
     sig = {}
     for j, axis in enumerate(free_idx):
         hat = A_hat[axis]
+        target = float(dchi2[j]) if dchi2 is not None else 1.0
         cap = max(60.0 * abs(hat), 60.0 * (lin_sig[j] if lin_sig is not None else scale))
         step0 = max(lin_sig[j] if lin_sig is not None else scale, 1e-3*scale)  # start at the linear sigma
         def dchi(v):
@@ -1710,9 +1719,9 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
                 if off > cap:
                     return cap, True                            # never rose by 1 -> unconstrained
                 d = dchi(hat + sign*off)
-                if d >= 1.0:                                    # parabolic interp in offset^2 to Delta-chi2=1
+                if d >= target:                                 # parabolic interp in offset^2 to the target rise
                     denom = d - prev_d
-                    o2 = (prev_off**2 + (off**2 - prev_off**2)*(1.0 - prev_d)/denom
+                    o2 = (prev_off**2 + (off**2 - prev_off**2)*(target - prev_d)/denom
                           if denom > 1e-12 else off**2)
                     return max(o2, 0.0)**0.5, False
                 prev_off, prev_d = off, d
@@ -7519,7 +7528,7 @@ class FittedOrbit:
         # -- see rational_nongrav_sigmas(). `_nongrav_profile` flags a fit that should profile.
         self.nongrav_sigmas = dict(meta.get("nongrav_sigmas") or {})
         self._nongrav_profile = bool(meta.get("nongrav_profile"))
-        self._rational_sigmas = None                 # lazy cache: (sigmas_dict, unconstrained_list, intervals_dict)
+        self._rational_sigmas = None                 # lazy cache: (key, (sigmas_dict, unconstrained_list, intervals_dict))
         self._jackknife_sigmas = None                # lazy cache: {axis: {se, z, spans_zero, flip, n}}
         # Advisory (non-blocking) notice that the fitted nongrav coefficients may be non-physical
         # (e.g. A1 implies a sub-rock density) -- surfaced as a UI banner / CLI note, never a veto.
@@ -7622,9 +7631,7 @@ class FittedOrbit:
         The one place the fit's covariance is formed; the delivered covariance is built from the
         same Jacobian (`delivered.delivered_param_inverse`)."""
         J = np.asarray(self._res.jac)               # d(norm resid)/d(params), m x (6[+k])
-        npar = J.shape[1]                           # 6, or 6+k with a nongrav model
-        dof = max(1, J.shape[0] - npar)
-        s2 = float(np.sum(self._res.fun**2)) / dof  # normalized-residual variance
+        # s2, the normalized-residual variance chi2/dof (`_fit_variance_scale`), is
         # ...FLOORED AT 1: the covariance may be scaled UP when the fit misses its
         # assigned sigmas, never DOWN when it beats them.
         #
@@ -7673,12 +7680,19 @@ class FittedOrbit:
         # the reason the ITF and identification paths use the LOV, clone clouds and
         # the range profile rather than this matrix. Not handled: no Gaussian
         # rescaling of this matrix reaches those tails.
-        s2 = max(s2, 1.0)
+        s2 = self._fit_variance_scale()
         try:
             full = np.linalg.inv(J.T @ J)
         except np.linalg.LinAlgError:
             full = np.linalg.pinv(J.T @ J)
         return s2 * full
+
+    def _fit_variance_scale(self):
+        """The factor on ``(J^T J)^-1`` in the fit's own covariance: the normalized-residual
+        variance chi2/dof, floored at 1 (the reason is with `_fit_param_inverse`)."""
+        J = np.asarray(self._res.jac)
+        dof = max(1, J.shape[0] - J.shape[1])
+        return max(float(np.sum(self._res.fun**2)) / dof, 1.0)
 
     def cov_floor_factor(self):
         """How much the s2 floor in :meth:`_param_inverse` widened this fit's
@@ -7701,8 +7715,9 @@ class FittedOrbit:
         out-gassing); this is the SAME inverse uncut -- the six cartesian state components
         followed by the model's free A coefficients in fit order. The LM carries those
         coefficients in `nongrav.MODELS[model]["scale"]` units, so their rows and columns
-        are lifted back into au/day^2 here -- the units `nongrav_params` reports -- which
-        makes the diagonal's square root equal `nongrav_sigmas` exactly.
+        are lifted back into au/day^2 here -- the units `nongrav_params` reports. The
+        displayed coefficient sigmas (`rational_nongrav_sigmas`) are this matrix's diagonal
+        wherever chi^2 is quadratic in the coefficient.
 
         Returns ``(cov, names)``: an (6+k)x(6+k) array and the matching label list
         ``["x", "y", "z", "dx", "dy", "dz", "A1", ...]``. A gravity fit gives the plain
@@ -8292,25 +8307,84 @@ class FittedOrbit:
     def observatory_codes(self):
         """The MPC codes of the stations whose observations the fit kept, sorted."""
         return sorted({o["obscode"] for o in self._incl_obs()})
+    def _nongrav_covariance_sigmas(self):
+        """``{axis: (sigma, dchi2)}`` for each fitted non-gravitational coefficient, from the
+        covariance in force (the delivered one, or the fit's own inside
+        `delivered.fit_covariance`): its 1-sigma in au/day^2, and the rise of the fit's chi^2 --
+        summed over the ASSIGNED observation sigmas -- that this covariance calls one sigma.
+
+        ``dchi2`` is the coefficient's variance over its variance at the assigned sigmas,
+        ``(J^T J)^-1``. It is 1 when the assigned sigmas are the error model, chi2/dof when the
+        fit missed them, and the loosening of the observation variances under the delivered
+        model: exactly that factor when every row is loosened alike (the rejection-rate scale),
+        the coefficient's own share of it when the rows differ (the comet photocentre term).
+        Empty when the solved parameter vector carries no coefficient."""
+        import pyroorb.nongrav as ng
+        model = self.nongrav_model
+        if model in (None, "none"):
+            return {}
+        try:
+            free_idx = ng.free_indices(model)
+            scale = ng.model(model)["scale"]
+            full = np.asarray(self._param_inverse(), float)
+            unit = np.asarray(self._fit_param_inverse(), float) / self._fit_variance_scale()
+        except Exception:
+            return {}
+        if full.shape[0] < 6 + len(free_idx) or full.shape != unit.shape:
+            return {}
+        out = {}
+        for j, axis in enumerate(free_idx):
+            var, var_unit = float(full[6 + j, 6 + j]), float(unit[6 + j, 6 + j])
+            if not (math.isfinite(var) and math.isfinite(var_unit) and var > 0.0 and var_unit > 0.0):
+                continue
+            out[ng.A_AXES[axis]] = (math.sqrt(var) * scale, max(1.0, var / var_unit))
+        return out
+
     def _compute_rational_sigmas(self):
-        """Lazily compute the profile-likelihood (Delta-chi2=1) 1-sigma for each fitted nongrav
-        coefficient, from this fit's own state / obs / backend (see _profile_nongrav_sigmas). Cached.
+        """Lazily compute the profile-likelihood 1-sigma for each fitted nongrav coefficient, from
+        this fit's own state / obs / backend (see _profile_nongrav_sigmas). Cached per covariance.
         Returns (sigmas_dict, unconstrained_list, intervals_dict) where sigmas_dict is the symmetric
         (conservative max-half-width) sigma per axis and intervals_dict is {axis: (minus, plus)} -- the
-        honest asymmetric Delta-chi2=1 half-widths. Falls back to the linear sigma (and a symmetric
-        interval) if anything is missing (e.g. a fit rebuilt without a live _ctx)."""
+        honest asymmetric half-widths.
+
+        The interval is taken under the SAME observation errors as the covariance in force
+        (`_nongrav_covariance_sigmas`): a coefficient is solved from the same residuals as the
+        state, so errors loosened for one are loosened for the other. Measured on 243P (comet,
+        10% rejected): the profile at a chi^2 rise of 1 gave A1 +-6.4e-10 beside a delivered
+        covariance of 1.33e-9 for the same coefficient; at the rise that covariance assigns (4.3)
+        it gives 1.33e-9. chi^2 is quadratic there; where it is not, the profile still follows the
+        valley, now out to the delivered rise. With nothing loosened and chi2/dof <= 1 the rise is
+        1 and the interval is unchanged.
+
+        The profile may show a coefficient LESS determined than the covariance says (a degenerate
+        valley), never more: a half-width under the covariance's sigma is shown as that sigma. A
+        chi^2 that rises faster than the fit's own Jacobian predicts is no evidence the coefficient
+        is better known -- on the measured case (2007 XB23 with a Yarkovsky model asked for, whose
+        solve stopped short of the minimum: chi^2 falls by 36 half a sigma away) it is the
+        solution and the re-fits not being at a minimum.
+
+        Without a profile (a fit not flagged for one, a radar joint solve, a fit rebuilt without a
+        live _ctx) the sigma is that covariance's own diagonal, symmetric."""
         import pyroorb.nongrav as ng
-        if self._rational_sigmas is not None:
-            return self._rational_sigmas
+        from pyroorb import delivered
+        cov = self._nongrav_covariance_sigmas()
+        key = (delivered.using_fit_covariance(), bool(self._nongrav_profile), tuple(sorted(cov.items())))
+        if self._rational_sigmas is not None and self._rational_sigmas[0] == key:
+            return self._rational_sigmas[1]
+
+        def _keep(result):
+            self._rational_sigmas = (key, result)
+            return result
+
+        lin = dict(self.nongrav_sigmas)
+        lin.update({nm: sg for nm, (sg, _rise) in cov.items()})
 
         def _fallback():
-            lin = dict(self.nongrav_sigmas)
-            return (lin, [], {k: (v, v) for k, v in lin.items()})   # symmetric interval from the linear sigma
+            return (dict(lin), [], {k: (v, v) for k, v in lin.items()})   # symmetric, from the covariance
         ctx = getattr(self, "_ctx", None)
         if (not self._nongrav_profile or ctx is None or self.nongrav_model in (None, "none")
                 or not hasattr(ctx.get("backend"), "predict_radec_jac_ng")):
-            self._rational_sigmas = _fallback()
-            return self._rational_sigmas
+            return _keep(_fallback())
         try:
             spec = ng.model(self.nongrav_model); gr = spec["gr"]; scale = spec["scale"]
             free_idx = ng.free_indices(self.nongrav_model)
@@ -8328,22 +8402,25 @@ class FittedOrbit:
             d = ((pred[:, 0] - ra + 180) % 360 - 180) * cosd
             r0 = _clamp(np.column_stack([d*3600.0/sra, (pred[:, 1]-dec)*3600.0/sdec]).ravel())
             chi2_min = float(np.sum(r0**2))
-            lin = [float(self.nongrav_sigmas.get(ng.A_AXES[a], scale)) for a in free_idx]
+            start = [float(lin.get(ng.A_AXES[a], scale)) for a in free_idx]
+            rise = [float(cov.get(ng.A_AXES[a], (None, 1.0))[1]) for a in free_idx]
             prof = _profile_nongrav_sigmas(backend, t0, state6, A_phys, free_idx, gr, scale,
-                                           tt, Rs, ra, dec, cosd, sra, sdec, chi2_min, lin_sig=lin)
-            sig = dict(self.nongrav_sigmas); unc = []
-            intervals = {k: (v, v) for k, v in self.nongrav_sigmas.items()}
+                                           tt, Rs, ra, dec, cosd, sra, sdec, chi2_min,
+                                           lin_sig=start, dchi2=rise)
+            sig = dict(lin); unc = []
+            intervals = {k: (v, v) for k, v in lin.items()}
             for axis in free_idx:
                 w_lo, w_hi, is_unc = prof[axis]
                 nm = ng.A_AXES[axis]
+                floor = cov[nm][0] if nm in cov else 0.0         # never tighter than the covariance
+                w_lo, w_hi = max(w_lo, floor), max(w_hi, floor)
                 sig[nm] = float(max(w_lo, w_hi))                 # symmetric = conservative half-width
                 intervals[nm] = (float(w_lo), float(w_hi))       # honest asymmetric (minus, plus)
                 if is_unc:
                     unc.append(nm)
-            self._rational_sigmas = (sig, unc, intervals)
+            return _keep((sig, unc, intervals))
         except Exception:
-            self._rational_sigmas = _fallback()
-        return self._rational_sigmas
+            return _keep(_fallback())
 
     def _compute_jackknife_sigmas(self):
         """Lazily compute the delete-one-tracklet JACKKNIFE robustness of each fitted nongrav
@@ -8501,10 +8578,12 @@ class FittedOrbit:
                 if d.get("assessed") and d.get("spans_zero")]
 
     def rational_nongrav_sigmas(self):
-        """The DISPLAYED nongrav 1-sigma: the profile-likelihood interval (Delta-chi2=1), computed
-        lazily on first call. This is the honest uncertainty -- it correctly reports a degenerate
-        coefficient as huge/unconstrained where the linear covariance sigma (self.nongrav_sigmas)
-        gives a fake-tight symmetric error. Use this for any user-facing +/- (CLI / as_dict / UI)."""
+        """The DISPLAYED nongrav 1-sigma: the profile-likelihood interval under the observation
+        errors of the covariance in force (the delivered one; the fit's own inside
+        `delivered.fit_covariance`), computed lazily on first call. This is the honest uncertainty
+        -- it correctly reports a degenerate coefficient as huge/unconstrained where the linear
+        covariance sigma (self.nongrav_sigmas) gives a fake-tight symmetric error. Use this for
+        any user-facing +/- (CLI / as_dict / UI)."""
         return dict(self._compute_rational_sigmas()[0])
 
     def rational_nongrav_intervals(self):

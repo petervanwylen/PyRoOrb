@@ -5,8 +5,8 @@ change the Python API. 0.9.1 is the first release on PyPI.
 
 ## 0.9.4 - 2026-12-04
 
-- The orbit uncertainty PyRoOrb reports (covariance, element sigmas, ephemeris uncertainty,
-  exports) is computed from observation errors loosened where the data show them understated:
+- The orbit uncertainty PyRoOrb reports (covariance, element sigmas, the +/- of a
+  non-gravitational coefficient, ephemeris uncertainty, exports) is computed from observation errors loosened where the data show them understated:
   every sigma is scaled by the fit's own rejection rate, and a comet (a comet designation, or
   an orbit with T_J < 2 or e >= 1) takes a measured photocentre term in quadrature
   (`pyroorb.delivered`). It is never smaller than the fit's own covariance; the orbit, the

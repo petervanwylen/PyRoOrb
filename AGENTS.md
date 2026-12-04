@@ -154,7 +154,7 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   Measured on 1259 short arcs against later orbits: arcs with rejections 81% -> 91% inside the 95%
   region, comets with rejections 67% -> 94%; reclaiming rejected obs at the loosened sigmas made
   orbits worse (not done). Never smaller than the fit's covariance (added observation variance);
-  orbit, weights, rejection and residuals unchanged. Every accessor (sigmas, U, ephemeris
+  orbit, weights, rejection and residuals unchanged. Every accessor (sigmas, the +/- of a non-gravitational coefficient, U, ephemeris
   ellipse, MC/LOV, exports) reports it; the fitting pipeline and every gate calibrated on the
   fit's own covariance run under `delivered.fit_covariance` (determinacy, ITF, mislink, hazard,
   popprior, identscan, Rubin finds, constrained/nongrav refits).

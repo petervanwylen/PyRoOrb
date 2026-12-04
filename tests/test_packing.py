@@ -55,6 +55,17 @@ def test_what_is_not_a_designation(s):
     assert ensure_unpacked(s) == s.strip()
 
 
+@pytest.mark.parametrize("s", ["1000P", "2024C", "1234A", "9999X", "1000P-B"])
+def test_a_four_digit_number_and_a_comet_letter_is_its_own_packed_form(s):
+    """'1000P' reads back as itself, so asking how its readable form packs asked the same
+    question again: pack_any never returned (RecursionError) for a numbered comet from 1000
+    on, and for any trksub of that shape -- the ADES reader packs every record's id."""
+    packed = packing.pack_any(s)
+    assert packed == pack_designation(s) and packing.is_packed(packed)
+    assert packing.pack_any(packed) == packed
+    assert ensure_unpacked(packed) == s
+
+
 @pytest.mark.parametrize("old, packed", [("A910 TF", "J10T00F"), ("A888 UA", "I88U00A"),
                                          ("A904 OA", "J04O00A"), ("A920 GA", "J20G00A")])
 def test_old_style_provisional_packs_as_its_year(old, packed):

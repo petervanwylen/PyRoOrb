@@ -1,6 +1,7 @@
 """The delivered uncertainty (`pyroorb.delivered`): observation errors loosened where the data show
 them understated, never smaller than the fit's own covariance, with the orbit, residuals and every
 internal decision unchanged."""
+import contextlib
 import json
 import math
 import pathlib
@@ -182,3 +183,97 @@ def test_refit_on_half_the_arc_is_not_loosened_as_half_rejected():
         half = pyroorb.refit(fit, include=np.arange(n) < n // 2)
     assert half.n_observations() == n // 2
     assert D.loosening(half)["scale"] == D.loosening(fit)["scale"]   # was 2.8 (f read as 0.5)
+
+
+# --- the non-gravitational coefficients ------------------------------------------------------------
+class _LinearBackend:
+    """A model linear in the state and the three A coefficients: chi^2 is exactly quadratic, so a
+    profile interval has a closed form to be checked against."""
+
+    def __init__(self, G, scale):
+        self.G, self.scale = G, scale                    # arcsec per unit of [state6, A / scale]
+
+    def predict_radec_jac_ng(self, t0, state6, A, others, gr, tt, Rs, hA=None):
+        theta = np.concatenate([np.asarray(state6, float), np.asarray(A, float) / self.scale])
+        pred = (self.G @ theta) / 3600.0
+        J = np.empty(self.G.shape[:2] + (6 + len(others),))
+        J[:, :, :6] = self.G[:, :, :6] / 3600.0
+        for j, ax in enumerate(others):
+            J[:, :, 6 + j] = self.G[:, :, 6 + ax] / 3600.0 / self.scale
+        return pred, J
+
+
+def test_profile_interval_is_taken_at_the_rise_the_error_model_calls_one_sigma():
+    """With every observation variance v times the assigned one, one sigma of a coefficient is
+    where the assigned-sigma chi^2 has risen by v (others re-fitted): sqrt(v) times the
+    assigned-sigma interval when chi^2 is quadratic, and the rise of 1 when v is 1."""
+    from pyroorb import fit_object as fo
+    rng = np.random.default_rng(3)
+    n, scale, free = 40, 1e-10, [0, 1]
+    G = rng.normal(size=(n, 2, 9))
+    G[:, :, 8] = 0.0                                      # A3 is not in the model
+    truth = np.concatenate([rng.normal(size=6), [2.0, -1.0, 0.0]])
+    obs = (G @ truth) / 3600.0 + rng.normal(size=(n, 2)) / 3600.0
+    M = G.reshape(2 * n, 9)[:, :8]
+    hat, *_ = np.linalg.lstsq(M, (obs * 3600.0).ravel(), rcond=None)
+    chi2_min = float(np.sum((M @ hat - (obs * 3600.0).ravel()) ** 2))
+    unit = np.sqrt(np.diag(np.linalg.inv(M.T @ M))[6:]) * scale
+    one = np.ones(n)
+    args = (_LinearBackend(G, scale), 0.0, hat[:6], [hat[6] * scale, hat[7] * scale, 0.0], free,
+            False, scale, np.arange(n, dtype=float), [None] * n, obs[:, 0], obs[:, 1], one, one, one,
+            chi2_min)
+    for rise in ((1.0, 1.0), (4.293, 3.112)):
+        got = fo._profile_nongrav_sigmas(*args, lin_sig=list(unit * np.sqrt(rise)), dchi2=list(rise))
+        for j, axis in enumerate(free):
+            w_lo, w_hi, unconstrained = got[axis]
+            want = unit[j] * math.sqrt(rise[j])
+            assert not unconstrained
+            assert abs(w_lo - want) < 1e-3 * want and abs(w_hi - want) < 1e-3 * want
+    default = fo._profile_nongrav_sigmas(*args, lin_sig=list(unit))          # no rise named: 1
+    assert abs(default[0][1] - unit[0]) < 1e-3 * unit[0]
+
+
+@pytest.mark.slow
+def test_a_comets_coefficient_sigmas_are_those_of_the_covariance_it_reports():
+    """243P (10% of its observations rejected, a comet): the A1 and A2 shown are solved from the
+    same residuals as the state, so they carry the same loosened observation errors. The profile
+    at a chi^2 rise of 1 showed A1 +-6.4e-10 beside a delivered covariance of 1.33e-9."""
+    import pyroorb
+    d = json.loads((pathlib.Path(__file__).parent / "fixtures" / "243P.json").read_text(encoding="utf-8"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit = pyroorb.fit_orbit(pyroorb.Observations(sorted(d["obs"], key=lambda o: o["jd_utc"])),
+                                nongrav="comet2", perturbers="off")
+    params = dict(fit.nongrav_params)
+    with D.fit_covariance():
+        cov_fit, names = fit.parameter_covariance()
+        shown_fit = fit.rational_nongrav_sigmas()
+    cov, _ = fit.parameter_covariance()
+    shown = fit.rational_nongrav_sigmas()
+    assert fit.nongrav_params == params                              # the coefficients themselves do not move
+    for nm in ("A1", "A2"):
+        k = names.index(nm)
+        assert shown[nm] == pytest.approx(math.sqrt(cov[k, k]), rel=0.05)          # one number, not two
+        assert shown_fit[nm] == pytest.approx(math.sqrt(cov_fit[k, k]), rel=0.05)  # the fit's own, on request
+        assert shown[nm] > 1.5 * shown_fit[nm]                                     # 2.07x and 1.76x measured
+    assert fit.as_dict()["nongrav_sigmas"] == shown and fit.nongrav_unconstrained == []
+
+
+@pytest.mark.slow
+def test_a_coefficient_is_never_shown_tighter_than_the_covariance_beside_it():
+    """2007 XB23 with a Yarkovsky model asked for: the solve stops short of the minimum, the
+    chi^2 profile is no parabola about it, and a half-width read off it came out at a fifth of
+    the covariance's sigma. The shown interval is the covariance's there, on both sides."""
+    import pyroorb
+    d = json.loads((pathlib.Path(__file__).parent / "fixtures" / "2007_XB23.json").read_text(encoding="utf-8"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit = pyroorb.fit_orbit(pyroorb.Observations(sorted(d["obs"], key=lambda o: o["jd_utc"])),
+                                nongrav="yarkovsky", perturbers="off")
+    for basis in (D.fit_covariance, contextlib.nullcontext):
+        with basis():
+            cov, names = fit.parameter_covariance()
+            sigma = math.sqrt(cov[names.index("A2"), names.index("A2")])
+            lo, hi = fit.rational_nongrav_intervals()["A2"]
+            assert min(lo, hi) >= sigma * (1 - 1e-9)
+            assert fit.rational_nongrav_sigmas()["A2"] >= sigma * (1 - 1e-9)

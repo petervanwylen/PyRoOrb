@@ -261,7 +261,10 @@ def pack_any(desig):
         return native
     if looks_packed(s) and unpack(s) is not None:
         return s                         # already packed (asteroid)
-    if unpack_any(s) is not None and pack_any(unpack_any(s)) == s:
+    readable = unpack_any(s)
+    # A numbered comet of four digits ("1000P") is its own packed form: asking how its
+    # readable form packs would ask this same question again, without end.
+    if readable is not None and (readable == s or pack_any(readable) == s):
         return s                         # already packed (comet / satellite)
     m = re.fullmatch(r"(\d+)([%s])(?:-([A-Za-z]+))?" % COMET_TYPES, s)
     if m:

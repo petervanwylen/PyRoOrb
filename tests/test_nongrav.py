@@ -577,9 +577,13 @@ def test_profile_likelihood_sigma():
     a2 = abs(f.nongrav_params["A2"])
     assert rat_a2 > 3.0 * lin_a2, "profile sigma should be much larger than the fake-tight linear sigma"
     assert rat_a2 > a2, "an unconstrained A2 must have sigma > |A2| (consistent with 0)"
-    # a fit NOT flagged for profiling (discovery's internal comparison trials) keeps the linear sigma
+    # a fit NOT flagged for profiling (discovery's internal comparison trials) shows the sigma of
+    # the covariance it reports, never a second number beside it
     lin_only = fo.refine_nongrav(grav, "yarkovsky", revert_if_worse=False, profile_sigmas=False)
-    assert lin_only.rational_nongrav_sigmas()["A2"] == lin_only.nongrav_sigmas["A2"]
+    cov, names = lin_only.parameter_covariance()
+    k = names.index("A2")
+    assert lin_only.rational_nongrav_sigmas()["A2"] == pytest.approx(float(np.sqrt(cov[k, k])), rel=1e-9)
+    assert lin_only.rational_nongrav_sigmas()["A2"] >= lin_only.nongrav_sigmas["A2"] * (1 - 1e-9)
 
 
 def test_coherent_block_nights():
