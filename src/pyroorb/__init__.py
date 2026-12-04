@@ -19,7 +19,7 @@ from pyroorb.delivered import fit_covariance
 import os as _os
 import warnings as _warnings
 
-__version__ = "0.9.3"
+__version__ = "0.9.4"
 
 # The engine loads on first use, not at `import pyroorb`: importing the package (or any
 # light submodule such as pyroorb.datadirs) must not read every module's environment-

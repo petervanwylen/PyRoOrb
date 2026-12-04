@@ -3,6 +3,37 @@
 PyRoOrb follows semantic versioning from 1.0.0; until then the 0.9.x releases may still
 change the Python API. 0.9.1 is the first release on PyPI.
 
+## 0.9.4 - 2026-12-04
+
+- The orbit uncertainty PyRoOrb reports (covariance, element sigmas, ephemeris uncertainty,
+  exports) is computed from observation errors loosened where the data show them understated:
+  every sigma is scaled by the fit's own rejection rate, and a comet (a comet designation, or
+  an orbit with T_J < 2 or e >= 1) takes a measured photocentre term in quadrature
+  (`pyroorb.delivered`). It is never smaller than the fit's own covariance; the orbit, the
+  weights, the rejections and the normalised residuals are unchanged.
+- The perihelion time is the passage nearest the epoch, not the last one before it.
+- Web page: a multi-opposition orbit is shown at today's epoch (elements, class, MOID, U, the
+  3D orbit and the orbit exports), a single opposition keeps its in-arc epoch; a fit that
+  expired on the server is re-fitted from the observations the page kept, so added ones are
+  not dropped; the MPC number and name label never holds a fit up.
+- Fits: a discovered non-gravitational orbit is polished once at the end (same model, same
+  observations, the better one kept); a fitted A3 more than 3x A1 carries an advisory; a
+  comet extension anchors on its dominant apparition; a non-gravitational delivery's metadata
+  comes from its re-bound force model; a refit refuses a named asteroid perturber field on a
+  fit solved without ASSIST.
+- Designations: one central converter handles every form (`packing.pack_any`, `unpack_any`,
+  `is_packed`), old-style provisionals such as `A910 TF` included. Comet fragments (73P-C and
+  the like) are found under their own designation, and a fragment the MPC answers empty for
+  is reported as such.
+- ITF search: one opposition passes the profile on 5 nights and then meets the chimera rule;
+  a lone night that is a chi2 standout is shown past the rival count; a collapsed
+  (one-variant) LOV fan always runs, so no tracklet is lost to it; LOV refinement no longer
+  drops a whole batch on one off-grid candidate and reports the candidates it left unmeasured.
+- Ephemeris: a minimum-elongation cut; a hidden run is marked with a gap line.
+- Identification checks: a lone dropped detection is never listed as an except: line.
+- Windows: an atomic file replace onto a file another reader or writer is busy with is
+  retried for up to 2 s instead of failing with PermissionError.
+
 ## 0.9.3 - 2026-11-24
 
 0.9.2 was prepared but never published to PyPI: 0.9.3 is the next release after 0.9.1 and
