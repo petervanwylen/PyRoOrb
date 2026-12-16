@@ -156,6 +156,11 @@ OBJECTS = [
     ("2009_DQ118", ["2009 DQ118"]),        # quasi-Hilda, frequent close Jupiter encounters, T_J=3.0
     ("944_Hidalgo", ["944"]),              # deep Jupiter-crosser, T_J=2.07, 2004 obs / 31 opp
                                            # (heavy multi-opposition; guards the recovery gate)
+    # main-belt comet under an asteroid designation (a 4.24 au, T_J 2.99; 390 obs, 8 apparitions
+    # 2001-2021): gravity rejects all 29 obs of 2012, and the linkage recovery stages could only
+    # return the same 326/390 (45 s) before comet2 discovery linked 365/390. Guards the
+    # non-gravitational exit from recovery (fit_object._nongrav_clears_trouble).
+    ("2003_BM80", ["2003 BM80"]),
     ("33822_2000AA231", ["33822"]),        # Jupiter Trojan, a=5.18, 1708 obs / 23 opp; its long-arc
                                            # IOD overflowed the Lambert solver (Newton dF) -> crash;
                                            # guards the OverflowError bail-to-next-method in twobody.lambert
@@ -760,6 +765,12 @@ OBJECTS = [
     #   fit rejected all of W68 and delivered q=0.05 at 59/68 @ 0.58". Right basin: 67/68 @ 0.39",
     #   q~1.6 (other orbit computers: q=1.54, Q=4.45). See test_iod_range_ambiguity.
     ("P2026_U1", ["P/2026 U1"]),
+    # --- RELAXED STATION SIGMAS UNDER A DISCOVERED YARKOVSKY. Three surveys' reported
+    #     0.2-0.37" is widened to 0.5" during the fit (26 observations), and the delivered
+    #     orbit is non-gravitational (comet3, fixed in advance: pyroorb.fixedmodels). The web's restored-session tests fit it through
+    #     the whole web route (tests/test_fitqueue_restore.py): a session that normalised its
+    #     re-solves by the unwidened sigmas showed the same orbit at 0.64, then 0.80.
+    ("2016_GW221", ["2016 GW221"]),
 ]
 
 

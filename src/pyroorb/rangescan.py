@@ -46,7 +46,7 @@ from scipy.optimize import least_squares
 
 import pyroorb.sr as _sr
 import pyroorb.obs_sources as _os
-from pyroorb.forward_model import predict_radec_batch, MU_SUN, los_unit
+from pyroorb.forward_model import predict_radec_multi, MU_SUN, los_unit
 from pyroorb.orbit_common import radec_residuals_arcsec
 from pyroorb.twobody import quick_aeq
 from pyroorb.iod import build_base_sim
@@ -58,14 +58,24 @@ MAX_ZOOM = 6               # further fine passes while the minimum's valley hold
 ZOOM_NODES = 3             # ...the fewest nodes inside min + DCHI2 that describe a valley's width
 N_V = 9                    # cold range-rate seeds per node (find_orb's vparam in [-1, 1])
 MAX_PROFILE_OBS = 10       # observations used per node; a dense tracklet is thinned in TIME
-Q_MIN_AU = 0.03            # a trial closer to the Sun than this is not scored (integration cost)
+Q_MIN_AU = 0.03            # no node's answer passes closer to the Sun than this
 BOUND_BARRIER = 1000.0     # weight of the |v|/v_escape - 1 barrier residual
 BOUND_TOL = 1e-3           # ...and how far past escape still counts as bound (see `profile`)
+STEP_ARCSEC = 0.01         # derivative step of a node's solve, as displacement on the sky
+RETRY_EVERY = 2            # every n-th other cold seed, tried when a node looks astray
+FTOL, XTOL = 1e-6, 1e-9    # a node's solve stops here: chi2 to one part in a million, against
+                           # DCHI2 = 9. An RA in degrees rounds at 2e-10 arcsec, which is 1e-7 of
+                           # a small chi2: asked for 1e-12, a solve that had arrived in 3-8
+                           # evaluations spent 15-40 more shrinking its step on that noise
 
 # --- the verdict ---------------------------------------------------------------------------
 DCHI2 = 9.0                # 3-sigma in one parameter: the allowed set is chi2 <= min + this
 MAX_REL_WIDTH = 0.5        # allowed interval, as a fraction of the best range: wider = not measured
 MAX_CHI2_PER_DOF = 4.0     # ...and SOMETHING has to fit, or "narrow" only means "uniformly bad"
+
+
+class _Crossed(Exception):
+    """A node's free solve tried an unbound orbit (see `profile`)."""
 
 
 def _thin(sub, times, rhohats, Robs, sig, keep=MAX_PROFILE_OBS):
@@ -117,7 +127,8 @@ def profile(sub, sigmas, n_rho=N_RHO, n_v=N_V, n_fine=N_FINE, r_max=_sr.SR_MAX_D
     if r_hi is None:
         return failed(f"no bound orbit reaches this arc from any distance under {r_max:g} au",
                       n_obs=len(sub), r_lo=r_lo, r_max=r_max)
-    n_resid = 2 * len(sub) + 1
+    n_resid = 2 * len(sub) + 2
+    V_obs = (Rl - R0) / dt
 
     def bound_excess(st):
         """|v| / v_escape - 1: positive when the trial is unbound (see the module docstring)."""
@@ -126,18 +137,25 @@ def profile(sub, sigmas, n_rho=N_RHO, n_v=N_V, n_fine=N_FINE, r_max=_sr.SR_MAX_D
             return 0.0
         return float(np.linalg.norm(st[3:])) / math.sqrt(2.0 * MU_SUN / r) - 1.0
 
-    def resid(st):
-        a, e, q = quick_aeq(st)
-        if not math.isfinite(q) or q < Q_MIN_AU:
-            return None
+    def resid(states, wall="one-sided", q_edge=False):
+        """Residual rows ``(m, n_resid)`` of `states`, all carried in one integration: the
+        astrometry, the escape barrier and, with `q_edge`, the pull onto q = Q_MIN_AU. None when
+        the FIRST one cannot be scored; the rows after it are its derivative neighbours."""
         try:
-            pred = predict_radec_batch(base, t0, st, tt, Robs)
+            pred = predict_radec_multi(base, t0, states, tt, Robs)
         except Exception:
             return None
-        dra, ddec = radec_residuals_arcsec(pred, ra, dec, cosd)
-        r = np.concatenate([dra / sig[:, 0], ddec / sig[:, 1],
-                            [BOUND_BARRIER * max(0.0, bound_excess(st))]])
-        return r if np.all(np.isfinite(r)) else None
+        out = np.empty((len(states), n_resid))
+        for k, st in enumerate(states):
+            dra, ddec = radec_residuals_arcsec(pred[k], ra, dec, cosd)
+            x = bound_excess(st)
+            out[k] = np.concatenate([
+                dra / sig[:, 0], ddec / sig[:, 1],
+                [BOUND_BARRIER * (x if wall == "two-sided" else max(0.0, x)),
+                 # sqrt(q) goes as the angular momentum, so it has a slope all the way to q = 0
+                 BOUND_BARRIER * (math.sqrt(abs(quick_aeq(st)[2]) / Q_MIN_AU) - 1.0)
+                 if q_edge else 0.0]])
+        return out if np.all(np.isfinite(out[0])) else None
 
     def state_at(rho, p):
         d = dec[0] + p[1] / 3600.0
@@ -145,33 +163,101 @@ def profile(sub, sigmas, n_rho=N_RHO, n_v=N_V, n_fine=N_FINE, r_max=_sr.SR_MAX_D
         return np.concatenate([R0 + rho * los_unit(a_, d), p[2:]])
 
     def fit_at(rho, p0):
-        def f(p):
-            r = resid(state_at(rho, p))
-            return r if r is not None else np.full(n_resid, 1e3)
-        try:
-            # trf + x_scale="jac": two sky offsets in ARCSEC beside three velocities in au/day
-            # are four orders of magnitude apart, and an unscaled LM walks that badly.
-            sol = least_squares(f, np.asarray(p0, float), method="trf", x_scale="jac",
-                                xtol=1e-12, ftol=1e-12, gtol=1e-12, max_nfev=300)
-        except Exception:
-            return None
-        c = float(np.sum(sol.fun ** 2))
-        return (c, np.asarray(sol.x, float)) if math.isfinite(c) else None
+        """The node's solve from `p0`: ``(chi2, p)`` or None. It may pass through orbits with
+        q < Q_MIN_AU, and when it ends on one the node's answer is on that limit: the solve goes
+        on from there along it. Refused at the limit instead, a solve stalled against it, up to
+        thousands above the node's minimum."""
+        def q_at(p):
+            return quick_aeq(state_at(rho, p))[2]
+
+        p0 = np.asarray(p0, float)
+        free = fit_from(rho, p0, False)
+        if free is None or q_at(free[1]) >= Q_MIN_AU:
+            return free
+        edge = [r for r in (fit_from(rho, p, True) for p in (free[1], p0))
+                if r is not None and q_at(r[1]) >= Q_MIN_AU * (1.0 - BOUND_TOL)]
+        return min(edge, key=lambda r: r[0]) if edge else None
+
+    def fit_from(rho, p0, q_edge):
+        # Every parameter's derivative step moves the body about STEP_ARCSEC on the sky over
+        # the arc. scipy's own step is absolute, 1.5e-8 in whatever the unit is: for the two sky
+        # offsets that is 1.5e-8 arcsec, where the rounding of an RA in degrees is already 1%
+        # of the difference, and the solve spent its iterations on that noise.
+        h_v = math.radians(STEP_ARCSEC / 3600.0) * rho / abs(dt)
+        h = np.array([STEP_ARCSEC, STEP_ARCSEC, h_v, h_v, h_v])
+
+        def solve(p0, wall, inside=False):
+            """One least-squares run: ``(chi2, p, finished)``, or None. `inside` stops it at the
+            first trial past escape, with the best point so far."""
+            last, best = {}, [math.inf, None]
+
+            def both(p):
+                """Residuals and Jacobian at `p`, from one integration."""
+                key = p.tobytes()
+                if last.get("key") != key:
+                    st = state_at(rho, p)
+                    if inside and bound_excess(st) > 0:
+                        raise _Crossed
+                    r = resid([st] + [state_at(rho, p + d) for d in np.diag(h)], wall, q_edge)
+                    if r is None:
+                        f, J = np.full(n_resid, 1e3), np.zeros((n_resid, 5))
+                    else:
+                        f, J = r[0], ((r[1:] - r[0]) / h[:, None]).T
+                        if not np.all(np.isfinite(J)):
+                            J = np.zeros((n_resid, 5))
+                    last.update(key=key, f=f, J=J)
+                    c = float(np.sum(f * f))
+                    if c < best[0]:
+                        best[:] = [c, p.copy()]
+                return last["f"], last["J"]
+
+            try:
+                # trf + x_scale="jac": two sky offsets in ARCSEC beside three velocities in
+                # au/day are four orders of magnitude apart, and an unscaled LM walks that badly.
+                sol = least_squares(lambda p: both(p)[0], p0, jac=lambda p: both(p)[1],
+                                    method="trf", x_scale="jac", xtol=XTOL, ftol=FTOL,
+                                    gtol=1e-12, max_nfev=300)
+            except _Crossed:
+                return (best[0], best[1], False) if best[1] is not None else None
+            except Exception:
+                return None
+            c = float(np.sum(sol.fun ** 2))
+            return (c, np.asarray(sol.x, float), True) if math.isfinite(c) else None
+
+        # The barrier is a kink at escape, and a solve that lands on the kink sees a derivative
+        # from one side only and stalls (chi2 20-30 above the node's true minimum at the far
+        # end of a scan). The minimum is either inside, where there is no barrier, or on
+        # the wall, where the barrier is smooth once it may push from both sides -- and
+        # when that solution is past escape the two penalties are the same function there.
+        p = p0
+        if bound_excess(state_at(rho, p)) <= 0:
+            got = solve(p, "one-sided", inside=True)
+            if got is not None and got[2]:
+                return got[:2]
+            if got is not None:
+                p = got[1]
+        got = solve(p, "two-sided")
+        if got is not None and bound_excess(state_at(rho, got[1])) >= 0:
+            return got[:2]
+        got = solve(p if got is None else got[1], "one-sided")
+        return None if got is None else got[:2]
 
     def cold(rho):
-        """Best bare transfer at this range over the range-rate freedom (find_trial_orbit)."""
-        best = None
+        """The bare transfers at this range over the range-rate freedom (find_trial_orbit), as
+        ``(chi2, p)``, best first."""
+        trials = []
         for v in np.linspace(-1.0, 1.0, n_v):
             st = _sr._trial_orbit(R0, L0, Rl, Ll, rho, float(v), dt, 0.0)
-            if st is None:
-                continue
-            r = resid(st)
-            if r is None:
-                continue
-            c = float(np.sum(r * r))
-            if best is None or c < best[0]:
-                best = (c, np.concatenate([[0.0, 0.0], st[3:]]))
-        return best
+            if st is not None:
+                q = quick_aeq(st)[2]
+                if math.isfinite(q) and q >= Q_MIN_AU:
+                    trials.append(st)
+        scored = []
+        for st in trials:
+            r = resid([st])
+            if r is not None:
+                scored.append((float(np.sum(r[0] * r[0])), np.concatenate([[0.0, 0.0], st[3:]])))
+        return sorted(scored, key=lambda c: c[0])
 
     grid = [float(x) for x in np.geomspace(r_lo, r_hi, n_rho)]
     best_at = {}
@@ -192,6 +278,41 @@ def profile(sub, sigmas, n_rho=N_RHO, n_v=N_V, n_fine=N_FINE, r_max=_sr.SR_MAX_D
                                                (dec_s - dec[0]) * 3600.0], st[3:]]))
             grid = sorted(set(grid) | {rho_s})
 
+    def carried(rho, rho_from, p):
+        """A neighbour's solution at this node's distance: the velocity relative to the observer
+        scaled with the distance, so the body keeps its motion on the sky. Carried unscaled it
+        starts thousands of arcsec off the arc, and the solve can end in another valley."""
+        return np.concatenate([p[:2], V_obs + (p[2:] - V_obs) * (rho / rho_from)])
+
+    own = {}
+
+    def best_of(rho, starts, got=None):
+        for p0 in starts:
+            r = fit_at(rho, p0)
+            if r is not None and (got is None or r[0] < got[0]):
+                got = r
+        return got
+
+    def own_start(rho):
+        """What a node reaches with no help from its neighbours: ``(cold seeds, best solve)``
+        from the best cold transfer and, at its distance, the known solution. The same in both
+        directions of a sweep, so it is solved once."""
+        if rho not in own:
+            seeds = cold(rho)
+            starts = [p for _, p in seeds[:1]]
+            if seed_at is not None and rho == seed_at[0]:
+                starts.append(seed_at[1])
+            own[rho] = seeds, best_of(rho, starts)
+        return own[rho]
+
+    retried = {}
+
+    def second_look(rho):
+        """The other cold transfers, for a node that came out far above its neighbour."""
+        if rho not in retried:
+            retried[rho] = best_of(rho, [p for _, p in own[rho][0][1:]][::RETRY_EVERY])
+        return retried[rho]
+
     def sweep(order):
         """One pass along the grid. Every node's least-squares starts from the BETTER of a cold
         transfer seed and its neighbour's solution -- never the neighbour alone: a continuation
@@ -200,24 +321,22 @@ def profile(sub, sigmas, n_rho=N_RHO, n_v=N_V, n_fine=N_FINE, r_max=_sr.SR_MAX_D
         per-node minimum kept, so no node inherits one pass's bad luck."""
         warm = None
         for rho in order:
-            seeds = []
-            c0 = cold(rho)
-            if c0 is not None:
-                seeds.append(c0[1])
+            seeds, got = own_start(rho)
             if warm is not None:
-                seeds.append(warm)
-            if seed_at is not None and rho == seed_at[0]:
-                seeds.append(seed_at[1])
-            got = None
-            for p0 in seeds:
-                r = fit_at(rho, p0)
-                if r is not None and (got is None or r[0] < got[0]):
-                    got = r
+                got = best_of(rho, [carried(rho, *warm[:2])], got)
+                if got is None or got[0] > warm[2] + DCHI2:
+                    # Either the valley's wall or a solve that went astray (the excluded
+                    # orbits near the Sun split a node's parameter space): only more starts
+                    # can tell, so the neighbour's velocity as it stands and the other seeds.
+                    got = best_of(rho, [warm[1]], got)
+                    more = second_look(rho)
+                    if more is not None and (got is None or more[0] < got[0]):
+                        got = more
             if got is None:
-                got = c0
+                got = seeds[0] if seeds else None
                 warm = None
             else:
-                warm = got[1]
+                warm = rho, got[1], got[0]
             if got is None:
                 continue
             if rho not in best_at or got[0] < best_at[rho][0]:

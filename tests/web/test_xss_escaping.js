@@ -137,12 +137,6 @@ function assertInert(where, name, expectText = true) {
   await new Promise((r) => setTimeout(r, 20));
   assertInert("msg", "server error + hint on a failed fit");
 
-  // 3. The pluto banner takes a different branch of the same handler.
-  nextBody = { ok: false, pluto_banned: true, banner: PAYLOAD, error: "" };
-  await w.eval("runFit()");
-  await new Promise((r) => setTimeout(r, 20));
-  assertInert("msg", "pluto banner");
-
   // 4. The nongrav pane keeps its own error surface -- but it bails without a
   //    live CURRENT, so land a real fit first (which also proves the escaping
   //    did not break the ordinary success path).

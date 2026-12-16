@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import pyroorb.fit_object as fo
+from pyroorb import ngdiscover
 from pyroorb import obs_sources
 from pyroorb import orbital_elements
 from pyroorb import mpc_orbit
@@ -231,21 +232,21 @@ def test_subsample_mask_keeps_every_night_and_stays_small():
     ev = _FakeEv(t)
     mask = np.ones(len(t), bool)
     mask[::7] = False                                  # some exclusions must be honoured
-    sub = fo._ng_subsample_mask(ev, mask)
+    sub = ngdiscover._ng_subsample_mask(ev, mask)
     assert sub is not None and sub.dtype == bool and sub.shape == mask.shape
     assert not np.any(sub & ~mask), "the subsample may only pick INCLUDED obs"
     n = int(sub.sum())
-    assert 0 < n <= 1.5 * fo.NONGRAV_SUBSAMPLE_TARGET, n
+    assert 0 < n <= 1.5 * ngdiscover.NONGRAV_SUBSAMPLE_TARGET, n
     # every apparition survives, with its endpoints (linspace keeps both ends of a group)
     days = np.floor(t).astype(int)
     opp = (days - days.min()) // 500
     for o in range(6):
         assert np.any(sub & (opp == o)), f"apparition {o} lost"
     # deterministic
-    assert np.array_equal(sub, fo._ng_subsample_mask(ev, mask))
+    assert np.array_equal(sub, ngdiscover._ng_subsample_mask(ev, mask))
     # below the threshold: no subsample at all
-    small = np.zeros_like(mask); small[:fo.NONGRAV_SUBSAMPLE_MIN_OBS] = True
-    assert fo._ng_subsample_mask(ev, small) is None
+    small = np.zeros_like(mask); small[:ngdiscover.NONGRAV_SUBSAMPLE_MIN_OBS] = True
+    assert ngdiscover._ng_subsample_mask(ev, small) is None
 
 
 def test_first_round_falls_back_when_the_subsample_declines():
@@ -258,7 +259,7 @@ def test_first_round_falls_back_when_the_subsample_declines():
         calls.append(int(mask.sum()))
         return {"choice": None if mask.sum() < len(t) else "comet2"}
     info = {}
-    sel, used, subsampled = fo._ng_first_round(ev, full, evaluate_declines, info, False)
+    sel, used, subsampled = ngdiscover._ng_first_round(ev, full, evaluate_declines, info, False)
     assert subsampled is False and used is full and sel["choice"] == "comet2"
     assert len(calls) == 2 and calls[0] < calls[1] == len(t), calls
     assert info["subsample"]["declined"] is True and info["subsample"]["n_full"] == len(t)
@@ -268,14 +269,14 @@ def test_first_round_falls_back_when_the_subsample_declines():
     def evaluate_accepts(mask):
         calls.append(int(mask.sum()))
         return {"choice": "comet2"}
-    sel, used, subsampled = fo._ng_first_round(ev, full, evaluate_accepts, info, False)
+    sel, used, subsampled = ngdiscover._ng_first_round(ev, full, evaluate_accepts, info, False)
     assert subsampled is True and int(used.sum()) == calls[0] < len(t) and len(calls) == 1
     assert info["subsample"]["declined"] is False
 
     # a small arc never subsamples and records nothing
     small = np.zeros_like(full); small[:100] = True
     calls.clear(); info = {}
-    sel, used, subsampled = fo._ng_first_round(ev, small, evaluate_accepts, info, False)
+    sel, used, subsampled = ngdiscover._ng_first_round(ev, small, evaluate_accepts, info, False)
     assert subsampled is False and used is small and calls == [100] and "subsample" not in info
 
 
@@ -295,12 +296,12 @@ class _Orb:
 
 def test_delivery_sane_refuses_a_catastrophic_model_over_a_clean_gravity():
     info = {}
-    assert fo._ng_delivery_sane(_Orb(180.0, 7432), _Orb(1.0, 1246), {}, info) is False
+    assert ngdiscover._ng_delivery_sane(_Orb(180.0, 7432), _Orb(1.0, 1246), {}, info) is False
     assert "catastrophic" in info["reason"] and "reverted to gravity" in info["reason"]
     # a catastrophic model over a catastrophic gravity is left to the other rules
-    assert fo._ng_delivery_sane(_Orb(180.0, 7432), _Orb(50.0, 7434), {}, {}) is True
+    assert ngdiscover._ng_delivery_sane(_Orb(180.0, 7432), _Orb(50.0, 7434), {}, {}) is True
     # the normal case
-    assert fo._ng_delivery_sane(_Orb(0.9, 7000), _Orb(9.0, 5900), {}, {}) is True
+    assert ngdiscover._ng_delivery_sane(_Orb(0.9, 7000), _Orb(9.0, 5900), {}, {}) is True
 
 
 def test_catastrophic_link_takes_the_seeded_route_for_an_mpc_fit(monkeypatch):

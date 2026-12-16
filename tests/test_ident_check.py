@@ -660,7 +660,7 @@ def test_attr_low_q_fallback_gate():
 
 
 def test_ident_far_bridge_skip_spares_two_night_anchors():
-    # arc_extend._ident_far_bridge_skip: in an ident hypothesis a main-belt anchor (q >= 1.3) skips
+    # arc_extend._ident_far_bridge_skip: in an ident hypothesis a main-belt anchor (q >= IDENT_FAR_MIN_Q) skips
     # the Tier-2 far bridge -- unless the anchor spans <= IDENT_BRIDGE_MAX_NIGHTS nights, whose far
     # prediction is too loose for a Tier-1 miss to mean anything (2015 XS276 = P12r4oH).
     # Pin every arm on a circular 2.5 au anchor.
@@ -684,6 +684,8 @@ def test_ident_far_bridge_skip_spares_two_night_anchors():
     assert skip(ev3, state, m3) is True                 # 3-night main-belt anchor -> skip, as before
     assert skip(ev, state) is True                      # no mask -> the q rule alone (old behaviour)
     assert skip(ev3, low_q, m3) is False                # low q -> bridge regardless
+    rd2 = np.array([1.595, 0, 0, 0, np.sqrt(MU_SUN / 1.595), 0])         # Mars-crosser q
+    assert skip(ev3, rd2, m3) is False                  # 2017 RD2 = CF6ZH72 -> bridge
     assert skip(SimpleNamespace(ident_mode=False, times_tdb=t3), state, m3) is False   # not ident
 
 
@@ -717,7 +719,7 @@ def test_ident_doomed_degenerate_gate():
             "a few-arcsec fit is not degenerate -- must NOT trip (below IDENT_DEGEN_RMS)"
         fo._degenerate_anchor_q = lambda obs, oc: 0.6           # low-q NEO
         assert not fo._ident_doomed_degenerate(_FakeFit(7542.0), [], None, IDENT), \
-            "a q<1.3 NEO garbage ident fit is cascade-RESCUABLE -- must NOT trip"
+            "a low-q NEO garbage ident fit is cascade-RESCUABLE -- must NOT trip"
         fo._degenerate_anchor_q = lambda obs, oc: None          # q undetermined
         assert not fo._ident_doomed_degenerate(_FakeFit(7542.0), [], None, IDENT), \
             "an undetermined q must be treated conservatively -- do NOT trip (keep the cascade)"
@@ -1010,6 +1012,34 @@ def test_y2_is_offered_for_review_named_but_not_submittable():
     # ONE message: the exception IS the story, so it must not be split into a headline plus a
     # caution repeating it (the reader saw two banners saying the same thing).
     assert v["cautions"] == [], v["cautions"]
+
+
+def test_y2_of_a_neo_or_neocp_object_is_submittable(monkeypatch):
+    # The same y2, were its object a NEO or on the NEOCP: the MPC resolves by hand the document
+    # its processing refuses, so it is sent rather than taken to a Jira ticket. Still a 'y2',
+    # still not clean, the excepted tracklet still named.
+    fit = _fit(_fix("PAIR_2015HP527"), inject_line=True)
+    assert ident_check.exceptions_sendable(fit) is None        # a main-belt pair, nothing waived
+    # ...on the NEOCP: one observation fetched from it (the flag ades.fetch_combined_neocp sets)
+    fit._obs[0]["neocp"] = True
+    try:
+        v = ident_check.linkage_verdict(fit)
+    finally:
+        del fit._obs[0]["neocp"]
+    assert v["code"] == "y2" and not v["clean"] and v["submittable"] is True, v
+    assert "EXCEPTIONS" in v["reason"] and "on the NEOCP" in v["reason"], v["reason"]
+    assert "NOT submittable" not in v["reason"], v["reason"]
+    # ...a NEO, by the search's own test on the joint orbit
+    from pyroorb.itf import anchor
+    monkeypatch.setattr(anchor, "is_neo", lambda cfg, q, e: True)
+    v = ident_check.linkage_verdict(fit)
+    assert v["code"] == "y2" and v["submittable"] is True, v
+    assert "is a NEO" in v["reason"], v["reason"]
+    # ...and neither waives a refusal that is not about the exception: a shape the engine could
+    # not measure stays unsubmittable
+    monkeypatch.setattr(ident_check, "exception_shape",
+                        lambda fit, _why=None: {"unknown": True, "error": "x"})
+    assert ident_check.linkage_verdict(fit)["submittable"] is False
 
 
 def test_lone_dropped_detection_is_not_an_exception():

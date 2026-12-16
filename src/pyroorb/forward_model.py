@@ -193,6 +193,49 @@ def predict_radec_batch(base_sim, t0_tdb, state0, times_tdb, Robs_helio):
     return out
 
 
+def predict_radec_multi(base_sim, t0_tdb, states, times_tdb, Robs_helio):
+    """:func:`predict_radec_batch` for several trial states at once: an ``(m, n, 2)`` array.
+
+    The trials ride as massless particles in ONE integration, so the planets are integrated
+    once for all of them: a state and its five or six finite-difference neighbours cost about
+    1.5 single sweeps, not six or seven. The step is the one the most demanding trial needs,
+    so a row agrees with its own single sweep to the integrator's rounding, not bit for bit.
+    Split outward from t0 as the single sweep is."""
+    times_tdb = np.asarray(times_tdb, float)
+    states = np.atleast_2d(np.asarray(states, float))
+    out = np.empty((len(states), len(times_tdb), 2))
+    _dl = _deadline.active()
+    after = np.flatnonzero(times_tdb >= t0_tdb)
+    before = np.flatnonzero(times_tdb < t0_tdb)[::-1]
+    for grp in (after, before):
+        if not len(grp):
+            continue
+        sim = base_sim.copy()
+        n_massive = sim.N
+        sun0 = sim.particles[0]
+        sx, sy, sz, svx, svy, svz = sun0.x, sun0.y, sun0.z, sun0.vx, sun0.vy, sun0.vz
+        for st in states.tolist():
+            sim.add(m=0.0, x=sx+st[0], y=sy+st[1], z=sz+st[2],
+                    vx=svx+st[3], vy=svy+st[4], vz=svz+st[5])
+        sim.N_active = n_massive              # the trials feel the planets, never each other
+        xyz = np.empty((sim.N, 3)); vel = np.empty((sim.N, 3))
+        rec = _sweepwatch.begin("rebound", t0_tdb, states[0], times_tdb)
+        try:
+            for i in grp:
+                if _dl is not None and _deadline.expired(_dl):
+                    _deadline.raise_for(_dl)
+                rec[_sweepwatch.AT] = i
+                sim.integrate(times_tdb[i] - t0_tdb)
+                sim.serialize_particle_data(xyz=xyz, vxvyvz=vel)
+                ra, dec = _radec_from_helio(xyz[n_massive:] - xyz[0], vel[n_massive:] - vel[0],
+                                            np.asarray(Robs_helio[i], float))
+                out[:, i, 0] = ra
+                out[:, i, 1] = dec
+        finally:
+            _sweepwatch.end(rec, sim)
+    return out
+
+
 def predict_state(base_sim, t0_tdb, state0, t1_tdb, nongrav=None):
     """Heliocentric-equatorial 6-state (au, au/day) of the asteroid at t1_tdb,
     integrated from `state0` at t0_tdb in the 8-planet point-mass model. Used to

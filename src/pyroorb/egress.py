@@ -21,9 +21,26 @@ ported, no source lines copied):
     storage; the bare block was ported to match what find_orb prints without sigmas.
 
 Everything heliocentric, J2000 ecliptic, which is what both formats assume and
-what ``FittedOrbit`` already produces.
+what ``FittedOrbit`` already produces. A satellite's orbit about its planet comes from the same
+writers with ``about="saturn"``: SOF (its C column is the planet's number), the element block,
+the state-vector JSON -- and, MPCORB having no such form, the MPC's own satellite element line
+(``to_satellite_line``).
 """
 import math
+
+#: SOF / MPC number of a central planet
+PLANET_NUMBER = {"mercury": 1, "venus": 2, "earth": 3, "mars": 4, "jupiter": 5, "saturn": 6,
+                 "uranus": 7, "neptune": 8}
+HELD_NOTE = ("the arc does not measure this orbit: it is held near the planet, "
+             "and is one orbit that fits")
+
+
+def _elements(fit, about=None):
+    """The fit's elements: heliocentric, or about the planet ``about``."""
+    if about is None:
+        return fit.elements()
+    from pyroorb import planetocentric
+    return planetocentric.planetocentric_elements(fit.state_vector(), fit.epoch_jd(), about)
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +219,33 @@ SOF_TEMPLATE = ("Name         |C |Te      .  |Tp              |q                
                 "Tfirst  .     |Tlast   .     |Twritten.   |H .  |G . ^")
 
 
+def to_satellite_line(fit, about):
+    """A satellite's orbit about the planet ``about`` as one line in the layout of the MPC's
+    Natural Satellites Ephemeris Service (read back by ``skycheck.natsat.parse_line``): packed
+    designation, epoch, T, peri., node, incl., e, q, planet, H, arc (days), observations, source,
+    first-last observation, rms. The packed epoch is a whole day, so an orbit fitted at a
+    fraction of one is carried to 0h first."""
+    import numpy as np
+    from pyroorb import force_assist, planetocentric
+    epoch = math.floor(fit.epoch_jd() - 0.5) + 0.5
+    state = np.asarray(fit.state(), float)[:6]
+    if epoch != fit.epoch_jd():
+        state = force_assist.helio_states_multi(fit.epoch_jd(), [state], [epoch],
+                                                asteroids=False)[0, 0]
+    el = planetocentric.planetocentric_elements(state, epoch, about)
+    if not float(el["e"]) < MPCORB_MAX_ECC:
+        raise ValueError(f"an orbit not bound to {about.capitalize()} has no satellite line; "
+                         "use the element block or SOF")
+    H, _ = fit.absolute_magnitude()
+    t = [o["jd_utc"] for o, m in zip(fit._obs, fit._mask) if m]
+    return "%-12s %5s %13.5f %9.5f %9.5f %9.5f %9.7f %9.7f %02d %5s %6d %5d     %-9s %s-%s %5.2f M-v 38" % (
+        (fit.packed_designation or "").strip(), _packed_epoch(epoch), el["Tp"],
+        el["arg_per"] % 360.0, el["asc_node"] % 360.0, el["i"], el["e"], el["q"],
+        PLANET_NUMBER[el["planet"]], "" if H is None else "%.2f" % H, round(max(t) - min(t)),
+        fit.n_observations(), "PyRoOrb", _packed_epoch(min(t)), _packed_epoch(max(t)),
+        fit.rms_residual())
+
+
 def _sof_field_value(spec, fit, el, written_jd):
     """Resolve one SOF template field (its leading specifier) to a renderable
     ('text'|'num'|'int'|'date'|'blank', payload). Mirrors put_elements_into_sof's
@@ -224,7 +268,7 @@ def _sof_field_value(spec, fit, el, written_jd):
             H, _ = fit.absolute_magnitude()
             return ("num", H) if H is not None else ("blank", None)
         if c == "G":  return ("num", fit.slope_parameter())
-        if c == "C":  return ("int", 0)   # central object: Sun -> 0 -> blank
+        if c == "C":  return ("int", PLANET_NUMBER.get(el.get("planet"), 0))   # Sun -> 0 -> blank
     if spec[0] == "T":
         if spec[1] == "p":  return ("date", el["Tp"])
         if spec[1] == "e":  return ("date", fit.epoch_jd())
@@ -307,12 +351,12 @@ def _now_jd():
     return 2440587.5 + _time.time() / 86400.0
 
 
-def to_sof(fit, with_header=True, written_jd=None, template=SOF_TEMPLATE):
+def to_sof(fit, with_header=True, written_jd=None, template=SOF_TEMPLATE, about=None):
     """Serialize ``fit`` to a SOF record. With ``with_header`` the self-describing
     column template precedes the data line (so the result is a complete, find_orb-
     readable .sof file). ``written_jd`` stamps the Twritten column (defaults to
-    *now*; pass a fixed JD for reproducible output)."""
-    el = fit.elements()
+    *now*; pass a fixed JD for reproducible output). ``about``: a planet to center on."""
+    el = _elements(fit, about)
     if written_jd is None:
         written_jd = _now_jd()
     line = _render_sof_line(template, fit, el, written_jd)
@@ -450,12 +494,13 @@ def _hhmmss(jd):
     return "%2d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
 
 
-def to_eightline(fit, precision=5, perih_time=True):
+def to_eightline(fit, precision=5, perih_time=True, about=None):
     """find_orb's 8-line element block (showelem.cpp:elements_in_mpc_format), as a
     newline-joined string. Heliocentric J2000-ecliptic; default precision 5 matches
     find_orb's `fo`/elements.txt output. Lines: designation / Perihelion / Epoch /
-    M+(2000.0)+P+Q / n+Peri.+P+Q / a+Node+P+Q / e+Incl.+P+Q / P+H+G+q+Q."""
-    el = fit.elements()
+    M+(2000.0)+P+Q / n+Peri.+P+Q / a+Node+P+Q / e+Incl.+P+Q / P+H+G+q+Q.
+    ``about`` a planet: "Periapsis", and '#' lines after the block naming the center."""
+    el = _elements(fit, about)
     a, e, q = el["a"], el["e"], el["q"]
     incl, node, argper = el["i"], el["asc_node"], el["arg_per"]
     M = el["M"] % 360.0
@@ -473,7 +518,7 @@ def to_eightline(fit, precision=5, perih_time=True):
     # 2. Perihelion (heliocentric -> "Perihelion")
     if 2.0 < Tp < 3000000.0:
         py, pm, pdd = _jd_to_ymd(Tp)
-        s = "   Perihelion %d %s %.*f TT" % (py, _MONTHS[pm - 1], precision, pdd)
+        s = "   %s %d %s %.*f TT" % ("Periapsis" if about else "Perihelion", py, _MONTHS[pm - 1], precision, pdd)
         if perih_time:
             s += " = %s (JD %.*f)" % (_hhmmss(Tp), precision, Tp)
         lines.append(s)
@@ -535,6 +580,8 @@ def to_eightline(fit, precision=5, perih_time=True):
         GAUSS_K = 0.01720209895
         SOLAR_GM = GAUSS_K * GAUSS_K
         t0 = a * math.sqrt(a * SOLAR_GM / SOLAR_GM)        # = a^1.5 (years; helio gm)
+        if about:
+            t0 = el["P"]
         t0_days = t0 * 365.25
         apo = q * (1.0 + e) / (1.0 - e)
         if t0 > 1e8 - 1.0:
@@ -552,6 +599,10 @@ def to_eightline(fit, precision=5, perih_time=True):
         s += "  Q " + _show_formatted_dist(apo, precision).lstrip()
         lines.append(s)
 
+    if about:
+        lines.append("# Center: %s system barycentre, J2000 ecliptic" % about.capitalize())
+        if fit.center_held:
+            lines.append("# Note: " + HELD_NOTE)
     return "\n".join(lines)
 
 
@@ -606,7 +657,7 @@ def _state_block(state6, cov6):
     }
 
 
-def state_vector_document(fit):
+def state_vector_document(fit, about=None):
     """The cartesian-state export as a plain dict (JSON-ready).
 
     Heliocentric position/velocity at the fit's epoch in au and au/day, with the
@@ -618,9 +669,15 @@ def state_vector_document(fit):
     inverse -- i.e. it already marginalises over the out-gassing parameters (see
     FittedOrbit._fit_param_inverse) -- so it is the right covariance for the six
     even though the solved parameter vector is longer.
+
+    ``about`` a planet: position and velocity relative to its system barycentre (DE440). The
+    covariance is the same one, the planet's state being known.
     """
     import numpy as np
     state_eq = np.asarray(fit.state(), dtype=float)[:6]
+    if about:
+        from pyroorb.planetocentric import planet_helio_state
+        state_eq = state_eq - planet_helio_state(about, fit.epoch_jd())
     cov_eq = np.asarray(fit.covariance_matrix("state"), dtype=float)[:6, :6]
     M = _eq_to_ecl_6x6()
     state_ecl = M @ state_eq
@@ -637,7 +694,7 @@ def state_vector_document(fit):
             "mjd_tdb": float(epoch - 2400000.5),
             "calendar": "%d %s %.6f TT" % (ey, _MONTHS[em - 1], ed),
         },
-        "center": "Sun (heliocentric)",
+        "center": f"{about.capitalize()} system barycentre" if about else "Sun (heliocentric)",
         "units": {"position": "au", "velocity": "au/day"},
         "covariance_order": list(_STATE_KEYS),
         "equatorial_J2000": _state_block(state_eq, cov_eq),
@@ -650,6 +707,8 @@ def state_vector_document(fit):
     if fit.nongrav_model not in (None, "none"):
         doc["nongrav_note"] = ("covariance is the 6x6 state block of the full inverse, "
                               "marginalised over the non-gravitational parameters")
+    if getattr(fit, "center_held", False):
+        doc["note"] = HELD_NOTE
     return doc
 
 

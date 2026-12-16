@@ -12,16 +12,17 @@ import numpy as np
 import pytest
 
 import pyroorb.fit_object as fo
+from pyroorb import ngdiscover
 
 
 # --- the routing ---------------------------------------------------------------------------
 def test_a_clean_pass_says_nothing():
-    outcome, note = fo._verification_outcome(None, 1.7, 1.0)
+    outcome, note = ngdiscover._verification_outcome(None, 1.7, 1.0)
     assert outcome == "pass" and note is None      # gravity worse is irrelevant when nothing failed
 
 
 def test_a_failed_chapter_with_a_sane_gravity_orbit_reverts():
-    outcome, note = fo._verification_outcome("necessity: dBIC 3.2 < 15", 1.01, 1.00)
+    outcome, note = ngdiscover._verification_outcome("necessity: dBIC 3.2 < 15", 1.01, 1.00)
     assert outcome == "revert"
     assert "reverted to gravity" in note and "dBIC 3.2" in note
 
@@ -30,16 +31,16 @@ def test_the_1_05_net_is_noise_tolerance_not_a_second_verdict():
     """Two orbits within 5% of each other in normalized rms are the same orbit; the net only
     exists to refuse a CATASTROPHIC rebuild (the wrong-basin class)."""
     why = "necessity: dBIC 3.2 < 15"
-    assert fo._verification_outcome(why, 1.0499, 1.0)[0] == "revert"
-    assert fo._verification_outcome(why, 1.05, 1.0)[0] == "revert"        # inclusive
-    assert fo._verification_outcome(why, 1.0501, 1.0)[0] == "unverified"
-    assert fo.VERIFICATION_REVERT_MAX_FACTOR == 1.05
+    assert ngdiscover._verification_outcome(why, 1.0499, 1.0)[0] == "revert"
+    assert ngdiscover._verification_outcome(why, 1.05, 1.0)[0] == "revert"        # inclusive
+    assert ngdiscover._verification_outcome(why, 1.0501, 1.0)[0] == "unverified"
+    assert ngdiscover.VERIFICATION_REVERT_MAX_FACTOR == 1.05
 
 
 def test_a_refused_revert_is_named_unverified_not_left_silent():
     """THE REGRESSION. A wrong-basin rebuild (6 sigma against the model's 1) must not revert --
     but it must not deliver the model looking clean either."""
-    outcome, note = fo._verification_outcome("necessity: dBIC 3.2 < 15", 6.0, 1.0)
+    outcome, note = ngdiscover._verification_outcome("necessity: dBIC 3.2 < 15", 6.0, 1.0)
     assert outcome == "unverified"
     assert "UNVERIFIED" in note                    # the state has a name
     assert "dBIC 3.2" in note                      # ...and still says WHICH chapter failed
@@ -52,9 +53,9 @@ def test_a_rebuild_that_produced_no_number_is_unverified_never_a_revert():
     already behaved this way (any comparison with NaN is False); it is kept deliberately, so
     the model is delivered under caution rather than replaced by an orbit with no rms."""
     why = "robustness: every assessed coefficient's cloud spans zero"
-    assert fo._verification_outcome(why, float("nan"), 1.0)[0] == "unverified"
-    assert fo._verification_outcome(why, 1.0, float("nan"))[0] == "unverified"
-    assert fo._verification_outcome(why, np.inf, 1.0)[0] == "unverified"
+    assert ngdiscover._verification_outcome(why, float("nan"), 1.0)[0] == "unverified"
+    assert ngdiscover._verification_outcome(why, 1.0, float("nan"))[0] == "unverified"
+    assert ngdiscover._verification_outcome(why, np.inf, 1.0)[0] == "unverified"
 
 
 # --- the channel it speaks through -----------------------------------------------------------
@@ -116,7 +117,7 @@ class _Orbit:
 def _tail(monkeypatch, reclaim, verify):
     import pyroorb.web.engine_api as api
     monkeypatch.setattr(api.fo, "_final_reclaim", reclaim, raising=False)
-    monkeypatch.setattr(api.fo, "_delivered_verification", verify, raising=False)
+    monkeypatch.setattr(ngdiscover, "_delivered_verification", verify, raising=False)
     return api
 
 
@@ -124,7 +125,7 @@ def test_web_tail_reports_the_model_the_delivered_orbit_actually_carries(monkeyp
     """The verification may REVERT to gravity; `auto_model` drives the model dropdown, so it
     is read off the orbit that comes back -- never left holding the pre-tail model."""
     api = _tail(monkeypatch,
-                lambda f, rows, oc: f,
+                lambda f, rows, oc, **k: f,
                 lambda f, rows: _Orbit(model=None))
     display, auto = api.post_discovery_tail(_Orbit("yarkovsky"), {})
     assert auto is None and display.nongrav_model is None
@@ -135,7 +136,7 @@ def test_web_tail_does_not_swallow_a_verification_failure(monkeypatch):
     surface most people look at, exactly the silent swallow _delivered_verification's
     docstring is emphatic about."""
     api = _tail(monkeypatch,
-                lambda f, rows, oc: f,
+                lambda f, rows, oc, **k: f,
                 lambda f, rows: (_ for _ in ()).throw(ValueError("boom")))
     display, auto = api.post_discovery_tail(_Orbit("yarkovsky"), {})
     assert auto == "yarkovsky"                         # an erroring instrument is not evidence
@@ -153,7 +154,7 @@ def test_web_tail_reports_a_failed_reclaim_and_still_verifies(monkeypatch):
         return f
 
     api = _tail(monkeypatch,
-                lambda f, rows, oc: (_ for _ in ()).throw(RuntimeError("nope")),
+                lambda f, rows, oc, **k: (_ for _ in ()).throw(RuntimeError("nope")),
                 _verify)
     display, auto = api.post_discovery_tail(_Orbit("yarkovsky"), {})
     assert seen.get("ran") is True
@@ -162,7 +163,7 @@ def test_web_tail_reports_a_failed_reclaim_and_still_verifies(monkeypatch):
 
 
 def test_web_tail_is_quiet_when_both_steps_succeed(monkeypatch):
-    api = _tail(monkeypatch, lambda f, rows, oc: f, lambda f, rows: f)
+    api = _tail(monkeypatch, lambda f, rows, oc, **k: f, lambda f, rows: f)
     display, auto = api.post_discovery_tail(_Orbit("yarkovsky"), {})
     assert auto == "yarkovsky" and display.nongrav_warning is None
 
@@ -177,7 +178,7 @@ def test_the_tail_keeps_the_radar_the_fit_used(monkeypatch):
     monkeypatch.setattr(radar, "refine_radar",
                         lambda f, r, oc, verbose=False: (seen.setdefault("radar", r), f)[1])
     api = _tail(monkeypatch,
-                lambda f, r, oc: (seen.setdefault("reclaim", r), f)[1],
+                lambda f, r, oc, **k: (seen.setdefault("reclaim", r), f)[1],
                 lambda f, r: (seen.setdefault("verify", r), f)[1])
     display, auto = api.post_discovery_tail(_Orbit("yarkovsky"), {}, rows)
     assert seen == {"radar": rows, "reclaim": rows, "verify": rows} and auto == "yarkovsky"

@@ -117,19 +117,21 @@ def set_for_tests(scorers):
     _LOADED, _UNLOADED = (None if scorers is None else tuple(scorers)), ()
 
 
-def judge(obs80_text, obscodes, scorers=None, verdicts=None):
+def judge(obs80_text, obscodes, scorers=None, verdicts=None, unvouched=False):
     """``(objections, not_run)`` for the linkage ``obs80_text``: every scorer's objection
     (sentences), and every scorer that could not judge it -- one that would not load, or
     raised.  ``scorers`` replaces the installed ones.  ``verdicts``, a list, receives the
     name of every scorer that gave a verdict (objected or did not), i.e. neither raised nor
-    answered :data:`NO_VERDICT`."""
+    answered :data:`NO_VERDICT`.  ``unvouched`` -- one of the linkage's tracklets has no
+    other judge (its leave-out prediction was too loose to test it): a scorer that carries
+    a stricter variant as its ``unvouched`` attribute is asked through that."""
     loaded = installed() if scorers is None else scorers
     objections = []
     not_run = [f"link scorer {spec} did not load" for spec in (_UNLOADED if scorers is None
                                                                 else ())]
     for fn in loaded:
         try:
-            why = fn(obs80_text, obscodes)
+            why = (getattr(fn, "unvouched", fn) if unvouched else fn)(obs80_text, obscodes)
         except Exception as ex:                              # noqa: BLE001 -- no verdict
             name = getattr(fn, "__qualname__", None) or type(fn).__name__
             not_run.append(f"link scorer {name} failed ({type(ex).__name__})")

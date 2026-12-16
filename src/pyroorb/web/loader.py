@@ -93,10 +93,6 @@ def fit_pasted(text, obscodes, force=False):
                 "hint": "expected MPC 80-column (OBS80) or ADES (PSV/XML)"}
 
     present = sorted({o.get("designation") for o in obs if o.get("designation")})
-    # Pluto ban: refuse pasted Pluto astrometry (by per-obs designation/packed number or
-    # name). It is a DE440 perturber and can't be fit unperturbed by itself.
-    if any(guards.is_pluto(c) for c in guards._pluto_candidates(obs=obs)) or any(guards.is_pluto(d) for d in present):
-        return engine_api.pluto_banned_payload()
     meta, present = paste_meta(obs, fmt)
     if radar_rows:                                # blob-carried radar -> fit_orbit folds it in (CLI parity)
         meta["radar"] = radar_rows
@@ -105,8 +101,6 @@ def fit_pasted(text, obscodes, force=False):
         fit = fo.fit_orbit(obs, obscodes, desig=meta["designation"], meta=meta,
                            verbose=False, force=force,
                            mpc_seed=fo.fetch_mpc_seed(obs, meta))
-    except guards.PlutoBanError:
-        return engine_api.pluto_banned_payload()
     except Exception as ex:
         return {"ok": False, "error": f"fit failed: {errors.describe(ex)}"}
     finally:
@@ -172,6 +166,7 @@ def add_to_fit(text, obscodes, session=None, fit_key=None, force=False):
     combined = sorted(list(base_obs) + added, key=lambda o: o["jd_utc"])
 
     meta, present = paste_meta(combined, fmt)
+    meta["center_request"] = engine_api.center_request_of(session=session, fit_key=fit_key)
     if radar_rows:                                # radar carried by the ADDED blob rides the union fit
         meta["radar"] = radar_rows
     # fit_obs_list manages the per-stage snapshot flag itself (so the fit-history

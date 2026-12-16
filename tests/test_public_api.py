@@ -121,8 +121,9 @@ def test_fit_options_reach_the_engine_unchanged(monkeypatch):
     """nongrav / center / detect_satellite / mpc_seed are spellings of the engine's own
     arguments; with perturbers="off" the defaults call it exactly as before they existed. With
     the screen on (the default) the engine fits gravity and automatic nongrav discovery runs
-    after the screen, in the field it settled (fit_object.discover_nongrav_after_field)."""
+    after the screen, in the field it settled (ngdiscover.discover_nongrav_after_field)."""
     from pyroorb import fit_object
+    from pyroorb import ngdiscover
     calls = []
 
     class _Fit:
@@ -137,7 +138,7 @@ def test_fit_options_reach_the_engine_unchanged(monkeypatch):
     monkeypatch.setattr(fit_object, "fetch_mpc_seed", lambda obs, meta: {"seed": meta["designation"]})
     monkeypatch.setattr(fit_object, "refine_perturbers",
                         lambda f, **kw: (order.append("perturbers"), f)[1])
-    monkeypatch.setattr(fit_object, "discover_nongrav_after_field",
+    monkeypatch.setattr(ngdiscover, "discover_nongrav_after_field",
                         lambda f, oc, rows, **kw: (order.append("nongrav"), (f, None))[1])
     obs = pyroorb.read_observations(OBS80)
     # perturbers="off": the engine exactly as before, its own discovery inside
@@ -231,7 +232,7 @@ def test_refit_holds_the_observation_set_and_swaps_the_model(monkeypatch):
     assert out.rejection_counts == (5, 1)                    # obs 2 left out by choice
     assert seen[-1] == ("grav", True, [True, False, True, True, True], 6, True)
     fit.nongrav_model, fit.radar = None, None
-    pyroorb.refit(fit, nongrav="comet2")                     # gravity fit: the profile seed
+    pyroorb.refit(fit, nongrav="comet2")                     # gravity fit: from zero
     assert seen[-1][:2] == ("ng", "comet2") and seen[-1][4] is False
     with pytest.raises(ValueError, match="entries"):
         pyroorb.refit(fit, [True, True])

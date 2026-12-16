@@ -95,6 +95,7 @@ from .linkage import (build_linkage, submit_linkage, delivered, collect_ids, db_
 from . import anchor, gatelog, gatestats, mpcrules
 from .obsreg import AdesRegistry
 from . import pickup
+from . import tracknames
 from .residual_trend import TREND_NOTE, measure_trends, two_axis_trend_warning
 from .obs80_fields import (obs_unique_id, obs_ids, drop_obs_ids, count_obs, split_obs80_long_lines,
                            n_observations)
@@ -4269,11 +4270,13 @@ def _build_and_submit(ctx, result, trial, obs_out, tracklets_all,
     # Name each tracklet by the database's trksub, not columns 6-12 of its line
     # (see linkage.db_trksubs).  The registry covers tracklets linked at a
     # shallower level, which are not among this level's rows.
+    # The seed's own tracklets need their names as much as the found ones.
     out_ids = obs_ids(obs_out)
+    doc_ids = out_ids | obs_ids(doc_combined)
     _reg = _ctx_registry(ctx)
-    trksubs = _reg.trksubs(out_ids) if _reg is not None else {}
+    trksubs = _reg.trksubs(doc_ids) if _reg is not None else {}
     trksubs.update((k, v) for k, v in db_trksubs(
-        r for t in tracklets_all for r in t["rows"]).items() if k in out_ids)
+        r for t in tracklets_all for r in t["rows"]).items() if k in doc_ids)
     respelt = sorted({(line_identifier(l), trksubs[obs_unique_id(l)])
                       for l in obs_out.splitlines()
                       if l.strip() and obs_unique_id(l) in trksubs
@@ -4298,7 +4301,10 @@ def _build_and_submit(ctx, result, trial, obs_out, tracklets_all,
     result.linkage = doc
     result.combined_obs80 = display_obs80(ctx, obs_out)
     result.itf_obs80 = obs_out
-    result.itf_trksubs = trksubs
+    result.itf_trksubs = {k: v for k, v in trksubs.items() if k in out_ids}
+    unnamed = tracknames.unnamed(doc)
+    if unnamed:
+        result.warnings.append(tracknames.caution(unnamed))
     ctx.telemetry["obs_count"] = trial.used - ctx.pub.used
     try:
         ctx.telemetry["U_diff"] = ctx.pub.U - trial.U

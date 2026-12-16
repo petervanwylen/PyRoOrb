@@ -17,9 +17,9 @@ than in a solo sweep. This test pins the agreement -- and thereby the Jacobian's
 ordering, scaling and penalty-row placement, which is what a plumbing mistake would break --
 rather than byte-identity.
 
-The inputs are the REAL ones: we run a fixture whose fit genuinely reaches the a-secant and
-capture the (evaluator, seed, mask, a_target) of its bridge calls, instead of inventing an
-anchor that might not resemble one.
+The inputs are a real short anchor: one apparition of a two-apparition object, pinned at semi-major
+axes either side of the fitted one, as the a-secant's probes are. (They used to be captured from a
+fit that reached the a-secant; with a converging solver 2008 KB12 links before it.)
 """
 import os
 import numpy as np
@@ -31,30 +31,23 @@ from _fixtures import FIX, load_fixture
 # runs a real (small) fit through the force model to capture live bridge inputs
 pytestmark = pytest.mark.slow
 
-# One of the nine regression objects whose fit reaches _fit_anchor_fixed_a at all, and the
-# cheapest of them (~2 s): a 2-opposition NEO the multi-rev bridge has to a-secant across.
 FIXTURE = "2008_KB12"
 
 
 @pytest.fixture(scope="module")
 def captured_calls():
-    """(ev, seed, mask, a_target) for every a-secant probe of a real fixture fit."""
+    """(ev, seed, mask, a_target) for a few a-secant probes about a real short anchor."""
     import test_regression as tr
 
-    calls = []
-    original = ae._fit_anchor_fixed_a
-
-    def recording(ev, seed, mask, a_target, **kw):
-        calls.append((ev, np.array(seed, float), mask.copy(), float(a_target)))
-        return original(ev, seed, mask, a_target, **kw)
-
-    ae._fit_anchor_fixed_a = recording
-    try:
-        tr.refit(load_fixture(os.path.join(FIX, FIXTURE + ".json")))
-    finally:
-        ae._fit_anchor_fixed_a = original
-    assert calls, f"{FIXTURE} no longer reaches the a-secant -- pick another fixture"
-    return calls
+    fit = tr.refit(load_fixture(os.path.join(FIX, FIXTURE + ".json")))[0]
+    ev = fit._ctx["ev"]
+    included = np.asarray(fit._mask, bool)
+    t = np.asarray(ev.times_tdb, float)
+    anchor = included & (np.abs(t - ev.t0) < 100.0)
+    assert anchor.sum() >= 6 and (included & ~anchor).any()
+    seed = np.array(fit._state, float)[:6]
+    a0 = ae.quick_aeq(seed)[0]
+    return [(ev, seed, anchor, a0 * f) for f in (0.995, 1.0, 1.005)]
 
 
 def _numeric_jac_result(ev, seed, mask, a_target):

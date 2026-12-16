@@ -68,18 +68,16 @@ IAS15_EPSILON_TIGHT = 1e-6
 
 C_AU_DAY = 173.1446326847
 
-# IAS15 integration accuracy. The default (1e-9) is machine precision; we only need
-# ~0.01" astrometry. 1e-5 keeps the fitted orbit/covariance essentially unchanged
-# (verified across heavy/short-arc-NEO/multi-apparition objects: element shifts < 0.1σ,
-# Δa sub-meter to ~100 m) while running ~12% faster than 1e-6 over the suite, with 0
-# regressions. Do NOT loosen further: at 3e-5 the integrator THRASHES on some orbits
-# (takes ever-smaller steps -> the suite ballooned 65s -> 144s). 1e-5 sits safely below
-# that cliff; if a future object ever thrashes here, the catch is a per-object epsilon
-# override / slow-path retry (the --force pattern).
-IAS15_EPSILON = 1e-5
+# IAS15 integration accuracy of gravity fits, predictions and delivered residuals: the same as the
+# non-gravitational solver's (IAS15_EPSILON_TIGHT), because an orbit solved at one tolerance and
+# evaluated at another is compared with itself. At 1e-5 one 2002 JR100 orbit scored chi2 763 where
+# 1e-6 through 1e-9 all give 81, and its force was refused for it; (398188)'s predictions were 23
+# sigma off. 1e-6 agreed with 1e-9 on all 121 objects measured. Never loosen past 1e-5: at 3e-5 the
+# integrator takes ever-smaller steps on some orbits.
+IAS15_EPSILON = 1e-6
 
 # With the 16 massive-asteroid perturbers active the force field is stiffer / higher-
-# frequency, and the loose 1e-5 above is NO LONGER safe: the multi-particle finite-
+# frequency, and a loose tolerance (measured at 1e-5) is not safe: the multi-particle finite-
 # difference Jacobian accumulates differential integration error between the nominal and
 # the 6 perturbed particles, which corrupts the LM step and DIVERGES the fit (2009 HV119:
 # a clean 0.32" gravity fit blew up to 17" with asteroids on, purely from this). A tight
@@ -605,8 +603,20 @@ def _apply_nongrav(ex, nongrav):
     if nongrav is None:
         return
     A, gr = nongrav
+    _set_particle_A(ex, A, gr)
+
+
+def _set_particle_A(ex, A, gr):
+    """Give each particle its out-gassing vector: `A` is (n, 3) or (n, 4), [A1,A2,A3] in au/day^2
+    and the perihelion offset DT in days. Any DT brings lagforce's force; otherwise it is ASSIST's
+    own, whose per-particle parameters are the three A's."""
     _set_gr(ex, gr)
-    ex.particle_params = np.asarray(A, dtype=float)      # [A1,A2,A3] for particle 0
+    A = np.atleast_2d(np.asarray(A, dtype=float))
+    if A.shape[1] == 4 and A[:, 3].any():
+        from pyroorb import lagforce
+        lagforce.attach(ex, A[:, :3], A[:, 3], gr)
+    else:
+        ex.particle_params = A[:, :3].ravel()
 
 
 # The Sun's barycentric state at a given TDB instant depends ONLY on time -- never on the
@@ -814,6 +824,47 @@ def predict_state(base_sim, t0_tdb, state0, t1_tdb, nongrav=None, asteroids=None
                      p.vx - sunv1[0], p.vy - sunv1[1], p.vz - sunv1[2]])
 
 
+# State steps (relative, floored at 1) of every fitting Jacobian: gravity, non-gravitational and
+# radar. They are forward differences, and a planetary encounter between the epoch and the
+# observations amplifies the step until the response is no longer linear. At 1.49e-8 on every
+# axis (25 m/s in velocity) a velocity column was 2% off on 2003 HM and 9% on 2008 NA, and a
+# solver with a wrong gradient stops where that gradient vanishes: (5604)'s gravity fit stopped at
+# chi2 1031 where the same observations reach 562, 2003 HM's Yarkovsky at 119 with A2 -2.8e-14
+# where they reach 68 with -1.14e-13 (JPL -1.17e-13), and 2008 NA's one-coefficient models ended
+# anywhere from 146 to 30000 by epoch and starting point. Measured against a central difference
+# on seven near-Earth objects, the velocity error falls with the step down to 1.5e-11 (at most
+# 1e-3 of a column); the position columns, which an encounter bends less, are at their best at
+# 1.5e-10 and lose to rounding below it ((1862)'s z column: 0.1% there, 0.5% at 1.5e-11).
+#
+# A short arc needs the opposite. Nothing has had time to grow, and the fine step moves the
+# object so little that rounding swamps the direction the arc barely measures: against the exact
+# (variational) partials, 360 arcs of 1.5 d to the whole record, the error along the weakest
+# direction at the 90th percentile is
+#     farthest observation from the epoch   1-3 d   3-10 d   30-100 d   1000-4000 d
+#     coarse step                            3%      0.4%     0.04%      90%
+#     fine step                              180%    33%      0.5%       0.9%
+# With the fine step, 23 of 153 two- and three-night fits ended higher on their valley and 5 lower
+# (a three-night main-belt object at e 0.997). Both are good where they change over.
+#
+# One rule for every solve: a comparison between a model that converges and one that stalls
+# measures the solver.
+COARSE_STEP = 1.49e-8
+FINE_POS_STEP = 1.49e-10
+FINE_VEL_STEP = 1.49e-11
+FINE_REACH_DAYS = 100.0
+
+
+def state_steps(state, t0_tdb, times_tdb):
+    """Per-axis forward-difference steps for the 6-state: the fine ones when any of
+    ``times_tdb`` lies more than FINE_REACH_DAYS from the epoch ``t0_tdb``, else COARSE_STEP."""
+    times = np.asarray(times_tdb, float)
+    if times.size and np.abs(times - t0_tdb).max() > FINE_REACH_DAYS:
+        rel = np.array([FINE_POS_STEP] * 3 + [FINE_VEL_STEP] * 3)
+    else:
+        rel = np.full(6, COARSE_STEP)
+    return rel * np.maximum(1.0, np.abs(np.asarray(state, float)[:6]))
+
+
 def predict_radec_jac_batch(base_sim, t0_tdb, state0, times_tdb, Robs_helio, h=None,
                             asteroids=None):
     """Predictions AND the analytic-quality Jacobian d(ra,dec)/d(state0) in ONE
@@ -846,8 +897,8 @@ def predict_radec_jac_batch(base_sim, t0_tdb, state0, times_tdb, Robs_helio, h=N
 def _jac_batch(t0_tdb, state0, times_tdb, Robs_helio, h, epsilon, asteroids=None):
     ephem = get_ephem(asteroids)
     state0 = np.asarray(state0, dtype=float)
-    if h is None:                                   # scipy-style relative step
-        h = 1.49e-8 * np.maximum(1.0, np.abs(state0))
+    if h is None:
+        h = state_steps(state0, t0_tdb, times_tdb)
     times_tdb = np.asarray(times_tdb, float)
     Robs_helio = list(Robs_helio)
     states = [state0] + [state0.copy() for _ in range(6)]   # particle 0 nominal, 1..6 perturbed
@@ -892,7 +943,8 @@ def predict_radec_jac_ng(t0_tdb, state0, A, free_idx, gr, times_tdb, Robs_helio,
     ASSIST's per-particle particle_params (forces.c reads params[3*j+0..2]), so the
     k extra Jacobian columns cost no extra ephemeris work -- the same trick the 6-D
     analytic Jacobian uses. `A` is the length-3 physical au/day^2 vector (fixed axes
-    included as 0); `free_idx` are the axes (0,1,2 = A1,A2,A3) being solved for.
+    included as 0), or four long with the perihelion offset DT in days; `free_idx` are the axes
+    (0,1,2,3 = A1,A2,A3,DT) being solved for.
 
     Returns (pred (n,2) [ra,dec] of the nominal orbit, jac (n,2,6+k)); the trailing
     k columns are d(ra,dec)/dA_i in PHYSICAL units (per au/day^2) -- the caller scales.
@@ -913,7 +965,7 @@ def predict_radec_jac_ng(t0_tdb, state0, A, free_idx, gr, times_tdb, Robs_helio,
     A = np.asarray(A, dtype=float)
     k = len(free_idx)
     if hstate is None:
-        hstate = 1.49e-8 * np.maximum(1.0, np.abs(state0))
+        hstate = state_steps(state0, t0_tdb, times_tdb)
     if hA is None:                                   # absolute step in each free A axis
         hA = np.array([1e-3 * (abs(A[i]) if A[i] else 1.0) for i in free_idx])
     times_tdb = np.asarray(times_tdb, float)
@@ -926,7 +978,6 @@ def predict_radec_jac_ng(t0_tdb, state0, A, free_idx, gr, times_tdb, Robs_helio,
     As = [A.copy() for _ in range(npart)]
     for j in range(k):
         As[7 + j][free_idx[j]] += hA[j]              # k A-perturbed
-    pp = np.concatenate(As).astype(float)            # flat [A1,A2,A3] per particle
 
     n = len(times_tdb)
     pred = np.empty((n, 2)); jac = np.empty((n, 2, 6 + k))
@@ -934,8 +985,7 @@ def predict_radec_jac_ng(t0_tdb, state0, A, free_idx, gr, times_tdb, Robs_helio,
     r_all = np.empty((n, npart, 3)); v_all = np.empty((n, npart, 3))
 
     def _setup(ex):
-        _set_gr(ex, gr)
-        ex.particle_params = pp                       # per-particle A1,A2,A3
+        _set_particle_A(ex, As, gr)
 
     # Serialize inside the loop (the buffer swaps each step), then do the RA/Dec geometry in
     # one vectorized pass, as _jac_batch does: the same per-element math as the per-obs
@@ -1017,16 +1067,14 @@ def helio_states_multi(t0_tdb, states, times_tdb, nongrav=None,
     if nongrav is not None:
         A, gr = nongrav
         A = np.asarray(A, float)
-        if A.ndim == 2:                               # (npart, 3): per-particle A1,A2,A3
-            if A.shape != (npart, 3):
-                raise ValueError(f"per-particle nongrav A must be ({npart}, 3), got {A.shape}")
-            pp = A.ravel()
-        else:                                         # (3,): same A for every particle
-            pp = np.tile(A, npart)
+        if A.ndim == 2:                               # (npart, 3 or 4): each particle its own
+            if A.shape not in ((npart, 3), (npart, 4)):
+                raise ValueError(f"per-particle nongrav A must be ({npart}, 3 or 4), got {A.shape}")
+        else:                                         # the same for every particle
+            A = np.tile(A, (npart, 1))
 
         def setup(ex):
-            _set_gr(ex, gr)
-            ex.particle_params = pp
+            _set_particle_A(ex, A, gr)
     for i, sim in _integrate_split(ephem, t0_tdb, list(states), times_tdb, epsilon,
                                    setup=setup):
         sim.serialize_particle_data(xyz=pos, vxvyvz=vel)   # FRESH read (buffer may swap)

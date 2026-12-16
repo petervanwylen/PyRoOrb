@@ -60,13 +60,15 @@ def declared_length(headers):
 
 @dataclass
 class MenuLink:
-    """A Tools-menu link. ``visible`` (no arguments) decides per page load whether it shows."""
+    """A Tools-menu link. ``visible`` (no arguments) decides per page load whether it shows.
+    Links with a ``section`` go under that heading, below all the links without one."""
     id: str
     href: str
     label: str
     title: str = ""
     new_tab: bool = True
     visible: Optional[Callable[[], bool]] = None
+    section: str = ""
 
 
 @dataclass
@@ -215,7 +217,7 @@ def _esc(s):
 
 
 def menu_html():
-    out = []
+    sections = {"": []}          # heading -> its links; "" (no heading) first
     for a in installed():
         for m in a.menu:
             try:
@@ -224,8 +226,14 @@ def menu_html():
             except Exception:
                 continue
             tab = ' target="_blank" rel="noopener"' if m.new_tab else ""
-            out.append(f'<a id="{_esc(m.id)}" href="{_esc(m.href)}"{tab} '
-                       f'title="{_esc(m.title)}">{_esc(m.label)}</a>')
+            sections.setdefault(m.section, []).append(
+                f'<a id="{_esc(m.id)}" href="{_esc(m.href)}"{tab} '
+                f'title="{_esc(m.title)}">{_esc(m.label)}</a>')
+    out = []
+    for name, links in sections.items():
+        if name:
+            out.append(f'<div class="menusection">{_esc(name)}</div>')
+        out += links
     return "\n      ".join(out)
 
 

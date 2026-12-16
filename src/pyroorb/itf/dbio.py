@@ -22,6 +22,7 @@ takes effect immediately).
 """
 
 import os
+import re
 import socket
 import threading
 
@@ -197,7 +198,7 @@ def _ensure_tunnel(target_host, target_port, timeout):
 
 
 def _connect(host, port, user, password, dbname, timeout,
-             statement_timeout_sec=0):
+             statement_timeout_sec=0, idle_in_transaction_timeout_sec=0):
     """psycopg2 connection, transparently tunneled through the HTTP proxy
     when the sandbox has no direct route.
 
@@ -206,11 +207,17 @@ def _connect(host, port, user, password, dbname, timeout,
     SHARED server, where a client socket timeout would abandon us but leave it
     running.  ``connect_timeout`` bounds only the handshake -- nothing bounded
     a query, which is how one corridor sweep hung a whole search (see
-    `DbSource.sweep_candidates`)."""
+    `DbSource.sweep_candidates`).
+
+    ``idle_in_transaction_timeout_sec`` (0 = none): the server ends a session that
+    sits this long inside an open transaction without running anything."""
     import psycopg2
     opts = {}
-    if statement_timeout_sec:
-        opts["options"] = f"-c statement_timeout={int(statement_timeout_sec * 1000)}"
+    settings = [f"-c {name}={int(sec * 1000)}" for name, sec in (
+        ("statement_timeout", statement_timeout_sec),
+        ("idle_in_transaction_session_timeout", idle_in_transaction_timeout_sec)) if sec]
+    if settings:
+        opts["options"] = " ".join(settings)
     try:
         return psycopg2.connect(database=dbname, host=host, port=port,
                                 user=user, password=password,
@@ -242,5 +249,64 @@ def connect_index(cfg):
     host = _require_host(cfg.db_index_host, cfg.db_index_user)
     password = _resolve_password(cfg.db_index_password, cfg.db_index_password_env,
                                  cfg.db_index_user)
+    # No statement ceiling (the maintenance jobs run for minutes), but a client that
+    # stops mid-transaction keeps its table locks until its session ends: on 2026-12-16
+    # one idle reader froze the whole identification queue that way.
     return _connect(host, cfg.db_port, cfg.db_index_user, password,
-                    cfg.db_name, cfg.db_connect_timeout)
+                    cfg.db_name, cfg.db_connect_timeout,
+                    idle_in_transaction_timeout_sec=cfg.db_index_idle_tx_timeout_sec)
+
+
+#: how long a schema change may wait for its table lock: every later query on the table
+#: queues behind the waiting change, so this is also how long it can hold them up
+DDL_LOCK_TIMEOUT_SEC = 5
+
+_DDL_FORMS = (
+    ("table", re.compile(r"CREATE TABLE IF NOT EXISTS (\w+)\.(\w+)\s*\(", re.I)),
+    ("index", re.compile(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (?P<name>\w+)\s+"
+                         r"ON (?P<schema>\w+)\.\w+", re.I)),
+    ("column", re.compile(r"ALTER TABLE (\w+)\.(\w+) ADD COLUMN IF NOT EXISTS (\w+)\s", re.I)),
+)
+
+
+def _ddl_present(cur, statement):
+    """Whether what ``statement`` creates exists already, read from the catalog (no lock
+    on the table itself). A statement of any other form is never present: it runs."""
+    for kind, form in _DDL_FORMS:
+        m = form.match(statement)
+        if m is None:
+            continue
+        if kind == "column":
+            cur.execute("SELECT EXISTS (SELECT 1 FROM pg_attribute a "
+                        "JOIN pg_class c ON c.oid = a.attrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = %s AND c.relname = %s AND a.attname = %s "
+                        "AND NOT a.attisdropped)", m.groups())
+        else:
+            schema, name = (m["schema"], m["name"]) if kind == "index" else m.groups()
+            cur.execute("SELECT EXISTS (SELECT 1 FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = %s AND c.relname = %s)", (schema, name))
+        return bool(cur.fetchone()[0])
+    return False
+
+
+def ensure_ddl(conn, ddl):
+    """Run the statements of ``ddl`` (``;``-separated) whose object does not exist yet, in
+    one transaction, and commit.
+
+    ``ALTER TABLE ... IF NOT EXISTS`` takes an exclusive lock even when it has nothing to
+    add, and while it waits for one every other query on the table waits behind it. So a
+    schema already in place is only read, and a real change gives up after
+    ``DDL_LOCK_TIMEOUT_SEC`` (``psycopg2.errors.LockNotAvailable``; nothing is changed, the
+    caller's next call tries again)."""
+    statements = [s.strip() for s in ddl.split(";") if s.strip()]
+    with conn.cursor() as cur:
+        missing = [s for s in statements if not _ddl_present(cur, s)]
+        # the catalog reads' transaction ends before any exclusive lock is asked for
+        conn.commit()
+        if missing:
+            cur.execute(f"SET LOCAL lock_timeout = '{int(DDL_LOCK_TIMEOUT_SEC * 1000)}ms'")
+            for s in missing:
+                cur.execute(s)
+    conn.commit()

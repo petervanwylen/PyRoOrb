@@ -27,22 +27,23 @@ from pyroorb.forward_model import los_unit, build_base_sim
 from pyroorb.obs80 import pack_designation, cache_stem
 from pyroorb.iod import initial_orbit, select_subarc, best_seed_subarc
 from pyroorb import arc_extend as _arc_extend_mod
-from pyroorb.arc_extend import (Evaluator, attempt_extensions, _clusters, _stadd, _soft_polish,
+from pyroorb.arc_extend import (Evaluator, reported_sigmas, attempt_extensions, _clusters, _stadd, _soft_polish,
                         _hsnap, _clamp, FIT_MIN_OBS, _link_oppositions,
                         auto_reject_within_arc, _final_redeem, _relax_overconfident_obscodes,
                         _included_span, ACTIVATE_NFEV)
 from pyroorb.orbit_common import IDENT_FAR_MIN_Q, ident_requested
-from pyroorb.orbit_common import night_index
 from pyroorb.weights import (sigma_for, overobserving_factors,
                      apparent_sky_motion, timing_inflated_sigmas)
-from pyroorb import photometry
+from pyroorb import centering, photometry
 from pyroorb import datadirs
 from pyroorb.mpc_orbit import fetch_mpc_orbit        # published-orbit seed for the well-observed fast path
 # Leaf modules this engine builds on: observer geometry / backend pick (obs_sources), the
 # fit-refusal guards (guards), and the classical-element math (orbital_elements).
 from pyroorb.obs_sources import observer_positions_batch, _force_backend
 from pyroorb.forcemodel import PinnedForce, pin, is_assist, excluded_body, pinned_asteroids
-from pyroorb.guards import assert_not_pluto, self_perturber_name
+from pyroorb.guards import requests_pluto, self_perturber_name
+from pyroorb import ngdiscover
+from pyroorb import ephembody as _ephembody
 from pyroorb.orbital_elements import (element_vector, state_eq_from_elements, ELEM_NAMES,
                               _ANGLE_IDX, earth_ecliptic_elements, n_oppositions)
 
@@ -76,12 +77,13 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
     the link honestly (residual structure, ident_check.systematic_misfit), never to
     declare a match. The default path is the one that decides whether obs belong
     together."""
-    # Hard backstop: refuse minor planet (134340) Pluto in EVERY form -- typed name /
-    # number, or self-identified by number in the fetched/pasted obs. It is a DE440
-    # perturber, so it cannot be fit unperturbed by itself. Every fit path (CLI, web
-    # designation, web paste, add-to-fit) funnels through here, so this one check
-    # cannot be bypassed even if an upstream pre-check is missed. See is_pluto().
-    assert_not_pluto(desig, meta, obs)
+    # Minor planet (134340) Pluto, in EVERY form -- typed name / number, or self-identified
+    # by number in the fetched/pasted obs -- is a mass of DE440: a particle on its orbit is
+    # thrown by the integrator's own Pluto, so nothing is fitted. The orbit delivered is the
+    # ephemeris itself, with the observations' residuals against it (ephembody.orbit). Every
+    # fit path (CLI, web designation, web paste, add-to-fit) funnels through here.
+    if requests_pluto(desig, meta, obs):
+        return _ephembody.orbit(obs, obscodes, desig, meta, "pluto")
     # SELF-PERTURBER guard: one of the 16 sb441-n16 asteroids cannot be fit in a force field
     # that contains IT (guards.self_perturber_name; force_assist.perturbers_off_for) -- (1)
     # Ceres fit against its own mass kept 19 of 7993 observations while the modern arc read
@@ -144,12 +146,19 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
     if len(obs) < FIT_MIN_OBS:
         raise ValueError(f"need at least {FIT_MIN_OBS} observations to determine an orbit "
                          f"(got {len(obs)})")
+    # A satellite's own designation says which planet it orbits: no detection needed.
+    if center is None and centering.auto_on(auto_center):
+        center = centering.named_planet(obs)
     # A satellite does not out-gas and is not in our asteroid-Yarkovsky regime; its heliocentric
     # orbit (it moves with the planet) can trip the heliocentric comet/Yark gates falsely. Disable
     # auto nongrav discovery on the told-the-center path unless the caller explicitly asked for it.
     if center is not None and auto_nongrav is None:
         auto_nongrav = False
     def _finalize(f):
+        # The rescues below are the heliocentric pipeline's: they re-fit without the planet, and
+        # a satellite's heliocentric orbit may honestly be hyperbolic (_prefer_bound_ecc).
+        if f.center is not None and not auto_nongrav:
+            return _append_final_stage(f)
         if _allow_sn_drop:
             f = _rescue_single_night_poison(f, obs, obscodes, desig, meta, force, verbose)
         f = _prefer_bound_ecc(_final_soft_polish(f), verbose)
@@ -167,48 +176,30 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
         #      NONGRAV=0 to disable.
         #   2. asteroid Yarkovsky/SRP (discover_nongrav) -- gated q<1.4 au, multi-apparition;
         #      validated zero-false-positive against JPL. PYROORB_AUTO_NONGRAV=0 to disable.
-        # The comet path runs FIRST and WINS the overlap: if a comet model is applied, the asteroid
-        # discovery is skipped (a low-q comet would otherwise also trip the asteroid gate). If the
-        # comet path only TRIGGERS but declines (no comet model justified), the asteroid path still
-        # gets its chance -- a low-q object can be Yarkovsky-not-outgassing.
+        # The comet path runs first. A comet model on a cometary designation stands; one reached on
+        # the Tisserand trigger alone must beat the asteroid path's model under the same
+        # parsimony rule (_run_nongrav_discovery). A comet path that declines leaves the asteroid
+        # path its chance -- a low-q object can be Yarkovsky-not-outgassing.
         do_comet = (auto_nongrav if auto_nongrav is not None
                     else os.environ.get("PYROORB_AUTO_COMET_NONGRAV", "1") != "0")
-        applied_comet = False
-        ng_disc = {}                       # the discovery record, attached to the delivered orbit below
-        if do_comet:
-            try:
-                f_c, cinfo = discover_comet_nongrav(f, verbose=verbose)
-                ng_disc["comet"] = cinfo
-                if cinfo.get("applied"):
-                    f, applied_comet = f_c, True
-            except Exception as ex:
-                if verbose:
-                    print(f"  discover_comet_nongrav skipped: {type(ex).__name__}: {ex}")
         do_auto = (auto_nongrav if auto_nongrav is not None
                    else os.environ.get("PYROORB_AUTO_NONGRAV", "1") != "0")
-        if do_auto and not applied_comet:
-            try:
-                f, ainfo = discover_nongrav(f, verbose=verbose)
-                ng_disc["asteroid"] = ainfo
-            except Exception as ex:
-                if verbose:
-                    print(f"  discover_nongrav skipped: {type(ex).__name__}: {ex}")
+        f_ng, _m, ng_disc = ngdiscover._run_nongrav_discovery(f, do_comet, do_auto, verbose)
+        moved = f_ng is not f
+        f = f_ng
         if ng_disc:
             f.nongrav_discovery = ng_disc
         # AUTO-DETECT a natural-satellite (planetocentric) orbit -- ON BY DEFAULT.
-        # Cheap: gated on a poor heliocentric rms, so a normal object costs one comparison and
-        # returns unchanged (0 of the 142 regression objects trip the gate -> byte-identical).
+        # Cheap: only an object inside a giant planet's Hill sphere, or one that fits badly, goes
+        # past the first comparison (0 of the 142 regression objects trip the gate -> byte-identical).
         # Only on the heliocentric path (`center is None`); the recursive re-fit autodetect runs
         # sets center, so this never recurses. PYROORB_AUTO_CENTER=0 or auto_center=False disables it.
-        if center is None:
-            do_auto_center = (auto_center if auto_center is not None
-                              else os.environ.get("PYROORB_AUTO_CENTER", "1") != "0")
-            if do_auto_center:
-                try:
-                    f = autodetect_center(f, obs, obscodes, desig, meta, verbose)
-                except Exception as ex:
-                    if verbose:
-                        print(f"  autodetect_center skipped: {type(ex).__name__}: {ex}")
+        if center is None and centering.auto_on(auto_center):
+            try:
+                f = centering.autodetect_center(f, obs, obscodes, desig, meta, verbose)
+            except Exception as ex:
+                if verbose:
+                    print(f"  autodetect_center skipped: {type(ex).__name__}: {ex}")
         # RADAR delay/Doppler rows: when the fetch attached radar astrometry
         # (meta['radar'], from the JPL radar dump or a user file's R/r + ADES radar records),
         # fold it into a final differential correction (radar.refine_radar — the
@@ -226,23 +217,23 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
         # LAST: re-judge the exclusions against the finished orbit -- the two
         # steps above are exactly the late movers whose improvements the rejection loop
         # never saw. No-op unless one of them actually moved the orbit.
-        f = _final_reclaim(f, radar_rows, obscodes, verbose)
+        f = _final_reclaim(f, radar_rows, obscodes, verbose, moved=moved)
         # The delivered model must survive the unified verification at the
         # FINISHED orbit -- the reclaim's delivery-grade rebuild is what exposes it (2012 VP6).
-        f = _delivered_verification(f, radar_rows, verbose)
-        return f
+        f = ngdiscover._delivered_verification(f, radar_rows, verbose)
+        if ng_disc and not getattr(f, "nongrav_discovery", None):
+            f.nongrav_discovery = ng_disc           # the radar solve builds a new orbit without it
+        f = ngdiscover._ask_yarkovsky(f, obscodes, radar_rows, do_auto, verbose)
+        return ngdiscover._law_for_size(f, obscodes, radar_rows, do_auto, verbose)
     # PLANETOCENTRIC ("told-the-center") path: the user asserted this object
-    # orbits a specific planet (--center saturn). Seed the fit with a planet-hinted IOD -- which
-    # resolves the topocentric-range degeneracy ordinary angles-only IOD cannot -- then run the
-    # same LM + drop/reclaim rejection as every other path. The heliocentric N-body fit itself is
-    # UNCHANGED (the planet is already a perturber); only the seed differs, and the elements are
+    # orbits a specific planet (--center saturn). Search for the orbit there (satfit.py), which
+    # ordinary angles-only IOD cannot find, then run the same LM + drop/reclaim rejection as
+    # every other path. The heliocentric N-body fit itself is UNCHANGED (the planet is already a
+    # perturber); only the start differs, and the elements are
     # reported planetocentrically downstream (planetocentric.report). fit.center records the center.
     if center is not None:
-        f = _fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center)
-        f = _finalize(f)
-        import pyroorb.planetocentric as _pc
-        f.center = _pc.resolve_planet(center)
-        return f
+        f = _finalize(centering.fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center))
+        return centering.or_heliocentric(f, obs, obscodes, desig, meta, verbose)
     # FAST PATH: a well-observed, multi-opposition object already has a published MPC orbit
     # better than any IOD seed -- seed straight from it and run only drop/reclaim, skipping
     # the slow IOD/subarc/extend cascade. The seed is fetched OUTSIDE the fit (the production
@@ -367,6 +358,25 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
             print(f"[ident] still-degenerate main-belt joint fit (rms {best.rms_residual():.0f}\") after "
                   f"re-anchor -- settled non-match, skipping night-drop/short-seed/grid")
         return _finalize(best)
+
+    # PHYSICS, NOT LINKAGE -- asked once the cheap re-anchor has run. Every stage below re-seeds
+    # or trims the gravity fit, which cannot help when what it misses is a force: a main-belt
+    # comet's out-gassing (2003 BM80: all 29 obs of its 2012 apparition rejected, every one of
+    # 71 recovery restarts returned the same 326/390, 45 s, before comet2 discovery linked
+    # 365/390) or a Yarkovsky drift that leaves an apparition discordant. When one linear step
+    # with the non-gravitational terms free settles the troubled apparitions, the fit goes to
+    # the delivery, whose own discovery then fits the model. Measured on every fixture that
+    # reaches recovery plus 67 objects with published non-gravitational orbits: it fired on 5
+    # (2007 EG, 2004 JN1, 2003 BM80, 2001 CQ36, (523599)), took their remaining recovery from
+    # 80 CPU s to 0.4, and changed no fixture's fit; (523599) delivered 387/391 @ 0.424" for
+    # 388/391 @ 0.423", (2001 CQ36) 0.4576" for 0.4581". Two or more oppositions only: one
+    # apparition cannot tell a drift from the orbit.
+    if not force and _still_troubled(best, obs) and best.n_oppositions() >= 2:
+        if _nongrav_clears_trouble(best, obs):
+            if verbose:
+                print("[force] a non-gravitational model settles the troubled apparition; "
+                      "skipping the linkage recovery stages")
+            return _finalize(best)
 
     # 2) DROP-SUSPECT-NIGHT -- fallback, only if re-anchoring left an apparition stranded.
     if _still_troubled(best, obs):
@@ -553,7 +563,12 @@ def _reanchor_apparition(fit, s, e, verbose=False):
                                                 epoch_new), float)
         if not np.all(np.isfinite(seed)):
             return None
-        ev2, ctx2 = _build_evaluator_at(geom, obs, epoch_new)
+        # the sigmas the fit has NOW (reported_sigmas): the geometry holds the arrays the fit
+        # began with, the same objects only until an evaluator is given arrays of its own
+        ev = ctx["ev"]
+        ev2, ctx2 = _build_evaluator_at({**geom, "sigma_ra": ev.sig_ra, "sigma_dec": ev.sig_dec,
+                                         "fit_sigma_ra": ev.fit_sig_ra,
+                                         "fit_sigma_dec": ev.fit_sig_dec}, obs, epoch_new)
         for k, v in ctx.items():                    # desig/meta/method/mpc_seed/... ride along
             ctx2.setdefault(k, v)
         ctx2["geom"] = geom
@@ -574,6 +589,58 @@ def _reanchor_apparition(fit, s, e, verbose=False):
         return out
     except Exception:
         return None
+
+
+def _nongrav_clears_trouble(fit, obs):
+    """Would a non-gravitational orbit settle what leaves the gravity fit troubled -- an
+    apparition stranded, or a linked one discordant? Asked only where the delivery's own
+    discovery can apply (a comet designation or cometary T_J, or the asteroid regime of
+    discover_nongrav). Gravity is re-fitted on the included observations plus every stranded
+    apparition, and one linear step with A1, A2, A3 free (ngscreen.stepped_residuals) must bring
+    each stranded apparition's median residual inside the rejection limit and each discordant
+    one's inside the discordance bar."""
+    from pyroorb import ngscreen
+    import pyroorb.arc_extend as ae
+    ctx = getattr(fit, "_ctx", None)
+    if ctx is None or not hasattr(ctx["backend"], "predict_radec_jac_ng"):
+        return False
+    a, _ = fit.semimajor_axis()
+    q, _ = fit.perihelion_distance()
+    tj = ngdiscover._comet_tisserand(fit)
+    comet = _is_comet_designation(fit) or (tj is not None and tj <= ngdiscover.COMET_TJ_MAX
+                                           and not (q is not None and q > ngdiscover.COMET_Q_MAX))
+    asteroid = (a is not None and a > 0 and q is not None and 0 < q < ngdiscover.NONGRAV_Q_MAX_AU
+                and fit.n_oppositions() >= ngdiscover.NONGRAV_MIN_OPP)
+    if not (comet or asteroid):
+        return False
+    ev = ctx["ev"]
+    times = np.array([o["jd_utc"] for o in fit._obs])
+    if len(times) != ev.n:
+        return False
+    inc = np.asarray(fit.is_included(), bool)
+    rs = np.array([r["resid_sigmas"] for r in fit.residuals()])
+    groups = []                                   # (obs indices judged, bar)
+    for (cs, ce) in _clusters(times):
+        sl = np.arange(cs, ce + 1)
+        if not inc[sl].any():
+            if times[ce] - times[cs] > 0.5:
+                groups.append((sl, ae.REJECT_LIMIT))
+        elif (int(inc[sl].sum()) >= DISCORDANT_MIN_OBS
+              and float(np.median(rs[sl][inc[sl]])) > DISCORDANT_SIGMA):
+            groups.append((sl[inc[sl]], DISCORDANT_SIGMA))
+    if not groups:
+        return False
+    mask = inc.copy()
+    for sl, bar in groups:
+        mask[sl] = True
+    try:
+        st, _ = ev.fit(np.asarray(fit._state, float), mask, thin=False)
+        after = np.full(ev.n, np.nan)
+        after[mask] = ngscreen.stepped_residuals(ctx, st, mask)
+    except Exception:
+        return False
+    meds = [float(np.median(after[sl])) for sl, _ in groups]
+    return all(np.isfinite(m) and m <= bar for m, (_, bar) in zip(meds, groups))
 
 
 def _still_troubled(fit, obs):
@@ -861,10 +928,21 @@ def _recover_joint_refit(best, obs, obscodes, desig, meta, times, clusters, verb
     return cand if _better_link(cand, best) else best
 
 
+# A sub-arc of DROP_NIGHT_ENDS_MIN or more nights offers only its first and last night to the
+# drop screen. Each candidate is a refit of the whole arc, so a long sub-arc paid one refit per
+# night; inside it a night has neighbours on both sides pinning the same stretch, while an end
+# night alone decides how far the seed reaches. Measured on every fixture that reaches recovery
+# plus 67 objects with published non-gravitational orbits: no fit changed, every drop-night
+# rescue in the suite still happens (2025 KV14's on a 7-night sub-arc among them), and the
+# screen fell from 28 to 1 CPU s on 2003 BM80 and 11 to 2 s on (523599).
+DROP_NIGHT_ENDS_MIN = 6
+
+
 def _suspect_night_groups(times, clusters, subarc):
     """Candidate nights to hypothesize-drop in --force: every single-night
     apparition, plus each night within the default sub-arc (the seed is most
-    poisoned by a contaminant there). Returns a list of frozensets of obs indices."""
+    poisoned by a contaminant there) -- only its first and last once it holds
+    DROP_NIGHT_ENDS_MIN nights or more. Returns a list of frozensets of obs indices."""
     t = np.asarray(times)
     groups = []
     def nights(s, e):
@@ -877,7 +955,10 @@ def _suspect_night_groups(times, clusters, subarc):
     for (cs, ce) in clusters:
         if t[ce] - t[cs] < 0.5:              # single-night apparition
             groups.append(frozenset(range(cs, ce+1)))
-    groups += nights(*subarc)                # each night of the sub-arc
+    sub_nights = nights(*subarc)
+    if len(sub_nights) >= DROP_NIGHT_ENDS_MIN:
+        sub_nights = [sub_nights[0], sub_nights[-1]]
+    groups += sub_nights                     # the sub-arc's nights (its two ends past 6)
     seen, uniq = set(), []
     for g in groups:
         if g not in seen:
@@ -1054,7 +1135,7 @@ def _final_soft_polish(fit):
     return _build_orbit(ctx, state2, keep, res2, getattr(fit, "_history", None))
 
 
-def _final_reclaim(f, radar_rows, obscodes, verbose=False):
+def _final_reclaim(f, radar_rows, obscodes, verbose=False, moved=False):
     """Rejection verdicts AGE as the orbit improves -- and the pipeline's last two
     movers (the delivered non-gravitational model, the radar joint) run AFTER both the
     rejection loop and the end-of-fit soft polish, so their improvements never reach the
@@ -1069,9 +1150,8 @@ def _final_reclaim(f, radar_rows, obscodes, verbose=False):
     orbit, the plain rebuild otherwise -- the radar rejoin, and for an elevated gravity fit
     one more soft polish (whose Escape-2 keep-within-2" is find_orb's own late redemption).
 
-    GATED to fire only when a late mover actually moved the orbit (a delivered nongrav model
-    or applied radar): an offline gravity fixture has neither, so the archive is untouched by
-    construction. Blind re-judgment of exclusions is the codebase's established semantics
+    GATED to fire only when a late mover actually moved the orbit (a delivered nongrav model,
+    applied radar, or `moved`: a declined discovery handing back a better gravity orbit). Blind re-judgment of exclusions is the codebase's established semantics
     (auto_reject redeems anything under the inner threshold every round; soft Escape 2
     reconsiders every obs within 2 arcsec) -- structural drops stay dead because their obs
     genuinely misfit, and the evaporation/keep guards bound the rest. KEEP-THE-BETTER: a
@@ -1080,7 +1160,7 @@ def _final_reclaim(f, radar_rows, obscodes, verbose=False):
     ctx = getattr(f, "_ctx", None)
     if ctx is None:
         return f
-    if not (getattr(f, "nongrav_model", None)
+    if not (moved or getattr(f, "nongrav_model", None)
             or (getattr(f, "radar", None) or {}).get("applied")):
         return f
     ev = ctx["ev"]
@@ -1110,11 +1190,13 @@ def _final_reclaim(f, radar_rows, obscodes, verbose=False):
             if result is None:
                 return f
             f2 = _build_orbit(ctx, state, mask, result, getattr(f, "_history", None))
+        # the soft polish before the radar: it rebuilds the orbit optically, and run last it
+        # delivered (4179) and (364136) without the radar rows just joined
+        if not getattr(f2, "nongrav_model", None):
+            f2 = _final_soft_polish(f2)
         if radar_rows and os.environ.get("PYROORB_RADAR", "1") != "0":
             import pyroorb.radar as _radar
             f2 = _radar.refine_radar(f2, radar_rows, obscodes, verbose=verbose)
-        if not getattr(f2, "nongrav_model", None):
-            f2 = _final_soft_polish(f2)
         # the reclaim changes the mask, not how the model was chosen -- carry the record
         # (refine_nongrav's fresh delivery does not, the same loss the radar joint had)
         f2.nongrav_discovery = getattr(f, "nongrav_discovery", None)
@@ -1201,10 +1283,12 @@ def _build_orbit(ctx, state, mask, result, history):
     fit = FittedOrbit(desig=ctx["desig"], obs=obs, result=result, epoch_tdb=ctx["epoch_tdb"],
                       seed_d=ctx["seed_d"], iod_method=ctx["method"], mask=mask,
                       resid_all=resid_all, history=history, meta=meta,
-                      sigma_ra=ctx["sigma_ra"], sigma_dec=ctx["sigma_dec"],
+                      sigma_ra=ctx["ev"].sig_ra, sigma_dec=ctx["ev"].sig_dec,
                       force_model=ctx["backend_name"], phot=phot)
     fit._ctx = ctx
     fit._history = history
+    fit.center = ctx.get("center")
+    fit.center_held = fit.center is not None and ev.prior is not None
     return fit
 
 
@@ -1219,116 +1303,48 @@ A2_PROFILE_GRID = np.array([-1e-11, -5e-12, -2e-12, -1e-12, -5e-13, 0.0,
 # inner-solar-system SRP occupies, |AMR| up to ~0.05, denser near zero and skewed positive because
 # SRP pushes OUTWARD (a negative A1 is unphysical and only there so the profile can see the sign).
 A1_PROFILE_AMR_GRID = np.array([-0.02, -0.01, -0.005, 0.0, 0.005, 0.01, 0.02, 0.03, 0.05])
-# Which non-gravitational axes the in-trial STALL RESCUE below profiles: A1 and A2 are
-# the two that trade against the semi-major axis and therefore corner a cold LM; A3 (normal) has
-# no such valley. Env override exists for A/B measurement only (PYROORB_NG_RESCUE="1" is the
-# pre-2026-08-26 behaviour, A2 only; "" disables the rescue).
-NONGRAV_RESCUE_AXES = tuple(int(x) for x in os.environ.get("PYROORB_NG_RESCUE", "0,1").split(",") if x.strip())
 
 
 def _profile_seed_axis(backend, t0, p0, scale, gr, tt, Rs, ra, dec, cosd, sra, sdec, m,
-                       axis=0, grid_phys=None, slot=0, continue_from_zero=False, early_stop=False,
-                       zero_cache=None):
-    """Seed a joint (state, A) LM by PROFILING ONE non-gravitational axis: freeze A[axis] on a
-    coarse physical grid, re-fit the 6-state at each, and return a p0 whose A (and its co-adapted
-    state) sit at the lowest-chi2 grid point -- already on the curved (A <-> semimajor-axis)
-    valley floor that the un-seeded LM cannot reach from the gravity corner.
+                       axis, grid_phys, slot):
+    """Start of a joint (state, A) solve found by PROFILING one non-gravitational axis: hold A[axis] at
+    each value of a coarse grid, re-fit the 6-state, and return `p0` with the state and coefficient of
+    the lowest chi2. `slot` is the axis's place in the parameter vector's A block (index 6 + slot).
 
-    Why this is not radial-specific: a coefficient acting ALONG TRACK is near-degenerate with the
-    semi-major axis, because both change the period. That is the documented A1 story, and it is if
-    anything MORE true of the transverse A2, whose entire signature IS a secular along-track drift.
-    `slot` is the axis's position in the parameter vector's A block (index 6 + slot).
+    Used by the delete-1 jackknife alone (refine_nongrav force_seed): on a subset with one tracklet
+    fewer, a single coefficient started from zero can still run off (2008 NA, A1 alone: chi2 15664
+    where 137 is the minimum, 1 of 16 subsets). On a full record nothing needs it.
 
-    The joint LM then polishes the exact coefficient -- the profile only has to land ON the ridge
-    near the minimum, so the grid is deliberately coarse (cheap: warm-started, loose-tol fits).
-
-    `zero_cache` (a dict, optional) memoizes the grid's A = 0 point. With every coefficient at zero
-    that state fit does not depend on which axis is being profiled, so the A1 and A2 profiles of one
-    comparison (same data, same gravity seed, same g(r)) would otherwise run the identical fit twice."""
-    import pyroorb.nongrav as ng
+    The walk goes outward from zero on each side, every step warm from the last, and stops at the first
+    rise (chi2 along the valley is convex). Started from the far end of the grid, the loose state fits
+    never recovered; started from the delivered coefficient, the estimates were no longer independent
+    (2008 NA: robustness z 2.15 -> 2047)."""
     from scipy.optimize import least_squares
-    a1_grid = np.asarray(grid_phys, float)
-    def _state_fit(a1, seed6):
+    grid = np.asarray(grid_phys, float)
+
+    def state_fit(value, seed6):
         A = [0.0, 0.0, 0.0]
-        A[axis] = float(a1)
-        # The shared factory's one-slot cache lets the LM's jac(p) reuse the integration its
-        # resid(p) at the same point already ran, instead of integrating the arc twice.
+        A[axis] = float(value)
         resid, jac, _ = _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr,
                                           np.empty(0), lambda p: A, [], np.empty(0), m)
-        r = least_squares(resid, seed6, jac=jac, method="lm",
-                          xtol=1e-6, ftol=1e-6, max_nfev=60)
+        r = least_squares(resid, seed6, jac=jac, method="lm", xtol=1e-6, ftol=1e-6, max_nfev=60)
         return np.asarray(r.x, float), float(np.sum(r.fun**2))
-    # `continue_from_zero` picks the WARM-START PATH through the grid, and it matters because the
-    # inner state fits are cheap and loose (60 evals, 1e-6):
-    #   False (default, the shipped A1 behaviour): chain along the grid in index order. Tuned
-    #     against 2026 NA1's comet2/srp descent -- left byte-identical.
-    #   True: walk OUTWARD FROM ZERO in each direction independently, so every step is a small
-    #     perturbation of an already-converged fit. Needed on the A2 axis, where starting from the
-    #     far end of the grid throws the orbit far enough off that the loose fits never recover:
-    #     every later warm start inherits the damage and the profile returns chi2 of 1e4-1e5
-    #     against a ~9e2 gravity baseline -- a garbage curve whose minimum can sit on the WRONG
-    #     SIGN (measured on 2008 NA: the chained profile put A2 at +2e-12 where the truth is
-    #     -1.2e-12, and the seed was useless).
-    # `early_stop` (only meaningful with continue_from_zero): walking outward from zero, stop a
-    # side at the first grid point whose chi2 is HIGHER than the previous one. The profile is the
-    # chi2 along a smooth curved valley -- convex about its minimum -- so once it rises the
-    # minimum is behind us. On a null object (the common case: the gate population's rescue
-    # "wins" by chi2 46.0 vs 46.1) each side stops after one step and the profile costs ~3 fits
-    # instead of 9-11; on a real signal the walk continues to the minimum exactly as before.
-    # The walk starts AT ZERO, and that is load-bearing rather than incidental. Starting it beside
-    # an already-known coefficient -- the delivered value, for the delete-1 jackknife's refits --
-    # makes it ~3x cheaper and was tried: the convexity stop then fires on the first point of each
-    # side, the seed IS the known coefficient, and the tight LM polishes a couple of parts in 1e4
-    # off it. Measured on 2008 NA (delete-1 of 14 tracklets): the cloud's MAD collapsed to 2e-15
-    # against a range spanning 1.9e-12, and the robustness z went 2.15 -> 2047. It is the same
-    # failure a warm start produces (z~700), reached by a different door: what makes a
-    # delete-1 estimate independent is that its seed does not know the full-arc answer, and an
-    # ORDERING that starts at that answer knows it.
-    best_state, best_chi2, best_a1 = p0[:6].copy(), np.inf, 0.0
-    if continue_from_zero:
-        sides = (a1_grid[a1_grid >= 0], a1_grid[a1_grid < 0][::-1])
-    else:
-        sides = (a1_grid,)
-    zero_state = p0[:6].copy()
-    zero_chi2 = np.inf
-    for side in sides:
-        s = zero_state.copy()
-        # Each side walks outward FROM zero, so its first step is judged against the A = 0 point,
-        # the side's true predecessor. That holds the negative side to the rule the positive side
-        # (which starts at zero) already follows: on a null profile both neighbours of zero rise
-        # and, the profile being convex about its minimum, no farther grid point can win.
-        prev = zero_chi2
-        for a1 in side:
-            zkey = (id(gr), s.tobytes()) if a1 == 0.0 and zero_cache is not None else None
-            if zkey is not None and zkey in zero_cache:
-                st, chi2 = zero_cache[zkey]
-                st = st.copy()
-            else:
-                st, chi2 = _state_fit(a1, s)
-                if zkey is not None:
-                    zero_cache[zkey] = (st.copy(), chi2)
-            s = st                              # warm-start the next grid point
-            if continue_from_zero and a1 == 0.0:
-                zero_state, zero_chi2 = st.copy(), chi2
+
+    zero_state, zero_chi2 = state_fit(0.0, p0[:6].copy())
+    best_chi2, best_state, best_value = zero_chi2, zero_state, 0.0
+    for side in (np.sort(grid[grid > 0]), np.sort(grid[grid < 0])[::-1]):
+        state, prev = zero_state, zero_chi2
+        for value in side:
+            state, chi2 = state_fit(value, state)
             if chi2 < best_chi2:
-                best_chi2, best_state, best_a1 = chi2, st, float(a1)
-            if early_stop and continue_from_zero and a1 != 0.0 and chi2 > prev:
+                best_chi2, best_state, best_value = chi2, state, float(value)
+            if chi2 > prev:
                 break
             prev = chi2
     out = p0.copy()
     out[:6] = best_state
-    out[6 + slot] = best_a1 / scale
+    out[6 + slot] = best_value / scale
     return out
-
-
-def _profile_seed_radial(backend, t0, p0, scale, gr, tt, Rs, ra, dec, cosd, sra, sdec, m):
-    """The A1 (radial SRP) profile seed: _profile_seed_axis on axis 0 over an area/mass-ratio grid
-    (A1 = SRP1AU * AMR) spanning what a credible inner-solar-system SRP occupies -- |AMR| up to
-    ~0.05 m^2/kg, denser near zero. Behaviour unchanged; see _profile_seed_axis for the rationale."""
-    import pyroorb.nongrav as ng
-    amr_grid = A1_PROFILE_AMR_GRID
-    return _profile_seed_axis(backend, t0, p0, scale, gr, tt, Rs, ra, dec, cosd, sra, sdec, m,
-                              axis=0, grid_phys=amr_grid * ng.SRP1AU, slot=0)
 
 
 def _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr, hA,
@@ -1336,14 +1352,13 @@ def _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr, hA,
     """Factory for the weighted (RA,Dec) residual/Jacobian closures every non-gravitational fit
     shares -- the ((pred-obs) wrapped)*cosd*3600/sigma residual and the cosd*3600/sigma-scaled,
     NaN-guarded Jacobian -- so the angle-wrap and weighting live in ONE place (they were hand-copied
-    across refine_nongrav, _profile_seed_radial and the corrector, where a change to either had to be
-    mirrored or silently diverge). `a_of_p(p)` maps the parameter vector to the physical [A1,A2,A3]
+    across its users, where a change to either had to be mirrored or silently diverge). `a_of_p(p)` maps the parameter vector to the physical [A1,A2,A3]
     (encapsulating fixed axes and the model/physical scale); `free_cols` are the A axes that get
     Jacobian columns; `col_scale` multiplies those physical columns into the variable the solver
-    carries (model `scale` for the scipy LM, 1.0 for the physical-unit corrector). Returns
+    carries. Returns
     (resid, jac, resid_only): resid/jac share a one-slot cache so the LM pays a single ASSIST
     integration per (resid,jac) pair; resid_only skips the Jacobian entirely (one integration) for
-    the many derivative-free evals the corrector's half-steps and the seed's state fits make."""
+    derivative-free evaluations."""
     kk = len(free_cols)
     cs = np.asarray(col_scale, float) if kk else None
     cache = {}
@@ -1372,91 +1387,6 @@ def _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr, hA,
         pred, _ = backend.predict_radec_jac_ng(t0, p[:6], a_of_p(p), [], gr, tt, Rs, hA=np.empty(0))
         return _weighted_resid(pred)
     return resid, jac, resid_only
-
-
-def _full_step_descent(resid_only, jac, p0, arc_days, n_steps=12):
-    """find_orb's `full_improvement` corrector (orb_func.cpp), ported: a bounded pure Gauss-Newton
-    descent that reaches degenerate non-gravitational minima the damped scipy LM stalls short of.
-    Each "full step" (find_orb's press-'f'): solve the FULL GN correction J.delta=-r (least-squares,
-    so it steps far along the flat A1<->semimajor-axis valley where LM's damping suppresses motion);
-    LIMIT it by find_orb's `scale_factor` so no STATE component moves more than 0.7*r (position) or
-    0.7*r/(0.5*arc) (velocity); apply, recompute; HALF-STEP back toward the previous orbit while the
-    rms jumped >1.5x (find_orb's HALF_STEPS). Best-seen is returned. The A columns must be ACCURATE
-    for the GN step to point right (a fixed finite-diff step is roundoff-swamped for a ~1e-11 comet
-    A1), so the caller passes `hA_nat`, each axis's ~1-sigma-effect step (find_orb's adaptive
-    `delta_val`). p0/params are in PHYSICAL A units. Cold, ~n_steps ASSIST integrations, no seed:
-    2026 NA1 comet2 chi2 47->39 (0.62"->0.49", near the 0.48" the ~5x-costlier radial seed reaches).
-    NOT robust alone (stalls on a pure well-conditioned A2, or the A1-only degeneracy) -- the caller
-    keeps min(this, the LM) so it can only ever improve on the LM, never regress. EARLY-EXITS once the
-    iterate stops MOVING (|delta-chi2| < 0.1% for two steps): a genuinely stuck comet keeps changing
-    chi2 every step -- it first OVERSHOOTS up, then walks steadily down the flat valley well past the
-    start (2026 NA1: 48 -> 81 -> 70 -> ... -> 34) -- whereas a no-out-gassing comet candidate (a
-    Damocloid that fits gravity, e.g. Hidalgo/Don Quixote) goes flat after one tiny step (941 -> 939
-    -> 938.8 -> 938.8 ...), the GN already at the LM's own minimum. Bailing on CONVERGENCE, not on
-    lack-of-improvement (which killed the descent during its overshoot recovery), trims the no-signal
-    candidates from all `n_steps` to ~3 for a result keep-the-better discards anyway."""
-    p = np.asarray(p0, float).copy()
-    r = resid_only(p)
-    best_chi2, best_p = float(np.sum(r**2)), p.copy()
-    c_prev = best_chi2                                          # chi2 of the previous iterate
-    rms = float(np.sqrt(np.mean(r**2)))
-    maxd = np.empty(6)
-    stale = 0                                                   # consecutive steps the iterate barely moved
-    for _ in range(n_steps):
-        J = jac(p)
-        delta, *_ = np.linalg.lstsq(J, -r, rcond=None)
-        rh = float(np.linalg.norm(p[:3]))                       # heliocentric distance (au)
-        maxd[:3] = rh * 0.7
-        maxd[3:] = rh * 0.7 / (arc_days * 0.5) if arc_days > 0 else rh * 0.7
-        sf = max(1.0, float(np.max(np.abs(delta[:6] / maxd))))  # find_orb scale_factor (state-bounded)
-        pnew = p + delta / sf
-        rN = resid_only(pnew); rmsN = float(np.sqrt(np.mean(rN**2))); h = 0
-        while rmsN > rms * 1.5 and h < 6:                       # HALF_STEPS backtracking
-            pnew = (pnew + p) * 0.5
-            rN = resid_only(pnew); rmsN = float(np.sqrt(np.mean(rN**2))); h += 1
-        if not np.all(np.isfinite(pnew)) or np.linalg.norm(pnew[:3]) > 1e3:
-            break                                               # is_unreasonable_orbit -> stop, keep best
-        p, r, rms = pnew, rN, rmsN
-        c = float(np.sum(rN**2))
-        if c < best_chi2:
-            best_chi2, best_p = c, p.copy()
-        stale = stale + 1 if abs(c - c_prev) < 1e-3 * c_prev else 0   # iterate barely moved -> converged
-        c_prev = c
-        if stale >= 2:                                          # flat for two steps -> stop early
-            break
-    return best_p, best_chi2
-
-
-def _adaptive_ng_hA(resid_phys, p0, k, scale, m):
-    """find_orb's adaptive numerical-derivative step (`delta_val`): for each free A axis, pick the
-    PHYSICAL finite-diff step whose worst single-observation residual effect is ~1 sigma, so the
-    Jacobian A column is neither roundoff-swamped (a fixed step is, for a ~1e-11 comet A1) nor
-    over-large. `resid_phys(p)` is the weighted residual with p carrying PHYSICAL A. Returns the
-    per-axis step array (find_orb targets 1.0, accepts [0.03,3.0] -- we bracket [0.3,3.0] and cap the
-    tweaks). A handful of derivative-free evals per axis, once, at the cold seed."""
-    r0 = resid_phys(p0)
-    hA = np.empty(k)
-    for j in range(k):
-        h = 1e-3 * scale
-        for _ in range(8):
-            pp = p0.copy(); pp[6 + j] += h
-            eff = float(np.max(np.sqrt(((resid_phys(pp) - r0).reshape(m, 2)**2).sum(1)))) + 1e-15
-            if 0.3 < eff < 3.0:
-                break
-            h *= 1.0 / eff
-        hA[j] = h
-    return hA
-
-
-def _cold_cornered(result, obs_resid, fit, k, m, stuck_frac=0.9):
-    """True when the cold LM barely improved on the gravity residual -- the signature of a degenerate
-    radial-A1 model stuck in the gravity corner, where find_orb's full-step corrector pays off (and
-    the only case worth its cost). A well-fitting model (rms well below gravity) is not cornered and
-    is left to the LM. Cheap: one derivative-free eval of the A=0 (gravity) residual over this mask."""
-    rms_lm = float(np.sqrt(np.mean(np.asarray(result.fun)[:2*m]**2)))
-    r_grav = obs_resid(np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)]))
-    rms_grav = float(np.sqrt(np.mean(r_grav**2)))
-    return rms_grav > 0 and rms_lm > stuck_frac * rms_grav
 
 
 # --- non-gravitational JACKKNIFE uncertainty ----------------------------------------------------
@@ -1555,26 +1485,13 @@ def _jackknife_unexplained_zeros(fit, model, axes):
     MAD toward zero -- inflating z, which is the phantom-hiding direction, and in the limit handing
     out MAD = 0 and z = infinity.
 
-    But an exact zero is NOT always a stall, and the difference is free to read. refine_nongrav's
-    own rescue profiles a cornered A1/A2 outward from zero and keeps the better, recording the axes
-    it tried in nongrav_diag["rescue_chi2"]; a zero that survived THAT is a genuine collapse --
+    But an exact zero is NOT always a stall. A refit made with the forced seed records the axes it
+    profiled in nongrav_diag["rescue_chi2"]; a zero that survived THAT is a genuine collapse --
     "deleting this tracklet kills the coefficient" -- which is exactly the evidence a robustness
-    test is asking for, and it stays in the cloud. Only an unexplained zero is worth the ~11s
-    forced seed, and only where the seed can actually run: the rescue covers A1/A2 on the
-    non-comet g(r) family, so an A3 or a comet-model zero is unexplainable and the refit is simply
-    dropped (an unchecked stall is not evidence either way).
-
-    `NONGRAV_RESCUE_AXES` (env `PYROORB_NG_RESCUE`, default both A1/A2) gates whether the FIRST,
-    cold call here can send an axis to `can` -- i.e. whether the plain LM's own stall is worth a
-    forced retry at all. It does NOT gate the forced retry's rescue itself: `refine_nongrav`'s
-    `force_seed=True` path always profiles both axes regardless of this env var (its own gate is
-    `not force_seed and axis not in NONGRAV_RESCUE_AXES`, which force_seed short-circuits), so a
-    SECOND call here, on the forced retry's result, always sees the axis in `rescue_chi2` and
-    routes it correctly as a survived collapse or a moved value -- never as unexplained. Only the
-    cold-pass decision to BUY the forced seed is affected: with an axis outside the configured set,
-    a stalled zero that would otherwise trigger a retry instead falls straight to `dead_z` and the
-    refit is DROPPED -- the conservative direction (lost statistical power, never a wrong
-    attribution)."""
+    test is asking for, and it stays in the cloud. Only an unexplained zero is worth the forced
+    seed, and only where the seed can run: A1/A2 on the non-comet g(r) family. An A3 or a
+    comet-model zero is unexplainable and the refit is dropped (an unchecked stall is not evidence
+    either way)."""
     import pyroorb.nongrav as ng
     zeros = [a for a in axes if float(fit.nongrav_params.get(a, 0.0)) == 0.0]
     if not zeros:
@@ -1585,7 +1502,7 @@ def _jackknife_unexplained_zeros(fit, model, axes):
     if not zeros:
         return [], []
     seedable = ng.model(model)["gr"] is not ng.COMET_GR
-    can = [a for a in zeros if seedable and ng.A_AXES.index(a) in NONGRAV_RESCUE_AXES]
+    can = [a for a in zeros if seedable and ng.A_AXES.index(a) in (0, 1)]
     return can, [a for a in zeros if a not in can]
 
 
@@ -1649,8 +1566,8 @@ def _jackknife_stats(values, base, n_tracklets, attempted, rejected):
 def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
                             tt, Rs, ra, dec, cosd, sra, sde, chi2_min, lin_sig=None,
                             dchi2=None):
-    """PROFILE-LIKELIHOOD 1-sigma for each free non-gravitational coefficient -- the RATIONAL
-    uncertainty the linear covariance s^2 (J^T J)^-1 fails to give when a coefficient is degenerate
+    """PROFILE-LIKELIHOOD 1-sigma for each free non-gravitational coefficient (`scale`: one LM
+    unit of each, nongrav.scales) -- the RATIONAL uncertainty the linear covariance s^2 (J^T J)^-1 fails to give when a coefficient is degenerate
     with the 6-state (a near-singular Jacobian reports a tiny symmetric sigma for a parameter that
     is really unconstrained). For each free axis we hold it at a trial value, RE-FIT the 6-state AND
     the other free coefficients, and find the offset at which the weighted chi^2 rises by 1 (=1
@@ -1672,15 +1589,17 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
     UI fit, never on the auto-discovery comparison trials (which keep the fast linear sigma)."""
     from scipy.optimize import least_squares
     A_hat = list(A_hat)
+    scale = np.broadcast_to(np.asarray(scale, float), (len(free_idx),))
     def _chi2_fixed(axis, value):
         """Re-fit the 6-state + the OTHER free axes with `axis` frozen at `value`; return chi^2."""
         others = [i for i in free_idx if i != axis]
         kk = len(others)
-        hA = np.full(kk, 1e-3) * scale if kk else np.empty(0)
+        unit = np.array([scale[free_idx.index(i)] for i in others])
+        hA = 1e-3 * unit
         def build(p):
             A = list(A_hat); A[axis] = value
             for j, ax in enumerate(others):
-                A[ax] = p[6 + j] * scale
+                A[ax] = p[6 + j] * unit[j]
             return A
         def resid(p):
             pred, _ = backend.predict_radec_jac_ng(t0, p[:6], build(p), others, gr, tt, Rs, hA=hA)
@@ -1692,10 +1611,10 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
             out[:, 0, :] = J[:, 0, :] * (cosd*3600.0/sra)[:, None]
             out[:, 1, :] = J[:, 1, :] * (3600.0/sde)[:, None]
             if kk:
-                out[:, :, 6:] *= scale
+                out[:, :, 6:] *= unit
             return np.where(np.isfinite(out), out, 0.0).reshape(2*len(tt), 6 + kk)
         p0 = np.concatenate([np.asarray(state6, float),
-                             [A_hat[i]/scale for i in others]])
+                             [A_hat[i] / u for i, u in zip(others, unit)]])
         r = least_squares(resid, p0, jac=jac, method="lm", xtol=1e-8, ftol=1e-8, max_nfev=40)
         return float(np.sum(r.fun**2))
 
@@ -1703,8 +1622,8 @@ def _profile_nongrav_sigmas(backend, t0, state6, A_hat, free_idx, gr, scale,
     for j, axis in enumerate(free_idx):
         hat = A_hat[axis]
         target = float(dchi2[j]) if dchi2 is not None else 1.0
-        cap = max(60.0 * abs(hat), 60.0 * (lin_sig[j] if lin_sig is not None else scale))
-        step0 = max(lin_sig[j] if lin_sig is not None else scale, 1e-3*scale)  # start at the linear sigma
+        cap = max(60.0 * abs(hat), 60.0 * (lin_sig[j] if lin_sig is not None else scale[j]))
+        step0 = max(lin_sig[j] if lin_sig is not None else scale[j], 1e-3*scale[j])  # start at the linear sigma
         def dchi(v):
             return _chi2_fixed(axis, v) - chi2_min
         # Seed the outward search AT the linear-sigma offset and interpolate PARABOLICALLY (chi^2 is
@@ -1768,7 +1687,7 @@ def _deliver_nongrav_orbit(ctx, fit, model, result, mask, ng_diag=None,
     spec = ng.model(model)
     free_idx = ng.free_indices(model)
     k = len(free_idx)
-    scale, gr = spec["scale"], spec["gr"]
+    scale, gr = ng.scales(model), spec["gr"]
     state = np.asarray(result.x[:6], float)
     A_phys = ng.full_A(model, result.x[6:])
 
@@ -1785,7 +1704,7 @@ def _deliver_nongrav_orbit(ctx, fit, model, result, mask, ng_diag=None,
     params, sigmas = {}, {}
     for j, axis in enumerate(free_idx):
         params[ng.A_AXES[axis]] = float(A_phys[axis])
-        sigmas[ng.A_AXES[axis]] = float(sig_scaled[j] * scale)
+        sigmas[ng.A_AXES[axis]] = float(sig_scaled[j] * scale[j])
 
     # `sigmas` above is the LINEAR covariance s^2 (J^T J)^-1 diagonal: fast, but it reports a tiny,
     # symmetric error for a coefficient that is degenerate with the state (near-singular Jacobian) --
@@ -1858,8 +1777,7 @@ def _deliver_nongrav_orbit(ctx, fit, model, result, mask, ng_diag=None,
 @fit_covariance
 def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
                    mask=None, revert_if_worse=True, tol=1e-10, constraints=None,
-                   profile_seed=True, profile_sigmas=True, radial_seed_all=False,
-                   seed_state=None, rescue_cache=None, force_seed=False, asteroids=False):
+                   profile_sigmas=True, seed_state=None, force_seed=False, asteroids=False):
     """Refit a converged orbit with a NON-GRAVITATIONAL model -- find_orb's "turn on
     the A1/A2/... parameters" step.
 
@@ -1874,9 +1792,7 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
     model-COMPARISON trials pass a looser NONGRAV_DISCOVER_TOL, because they only need the
     chi2-gain to decide fire/no-fire (which is settled in a handful of evals) -- not a fully
     polished orbit. The chosen model is then re-fit here at the tight default for delivery.
-    The seeded-srp discovery trial passes the intermediate NONGRAV_INTERACTIVE_TOL (tight
-    enough that the profile-seed holds instead of sliding back down the degenerate valley to
-    A1=0, but looser than delivery). The interactive web UI uses the tight default -- a manual
+    A warm-started trial passes the intermediate NONGRAV_INTERACTIVE_TOL. The interactive web UI uses the tight default -- a manual
     model switch must reproduce the auto fit exactly (see engine_api._apply_interactive).
 
     The gravity fit (arc selection, outlier rejection, cluster activation) is left
@@ -1911,7 +1827,7 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
         raise RuntimeError("non-gravitational refit needs the ASSIST backend "
                            "(force_assist); the rebound 8-planet backend has no nongrav force")
     if asteroids:
-        # The whole refit -- LM residuals, rescue profile, corrector -- in the field the
+        # The whole refit in the field the
         # orbit is delivered in (_nongrav_field, also asked by _deliver_nongrav_orbit), so the
         # coefficients are solved where they are labelled and verified, and nothing
         # downstream drifts back to planets-only or to the 16 without the screened bodies.
@@ -1924,7 +1840,7 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
     ev.restore_link_relaxation()
     free_idx = ng.free_indices(model)
     k = len(free_idx)
-    scale, gr = spec["scale"], spec["gr"]
+    scale, gr = ng.scales(model), spec["gr"]
     t0 = ctx["epoch_tdb"]
     mask = _caller_mask(fit, mask)
     idx = np.flatnonzero(mask)
@@ -1932,8 +1848,7 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
     ra, dec, cosd = ev.ra[idx], ev.dec[idx], ev.cosd[idx]
     sra, sdec = ev.fit_sig_ra[idx], ev.fit_sig_dec[idx]
     m = len(idx)
-    arc_days = float(tt.max() - tt.min()) if m else 0.0
-    hA_phys = np.full(k, 1e-3) * scale            # forward-diff step, physical au/day^2
+    hA_phys = 1e-3 * scale                        # forward-diff step, physical units
 
     # Optional element constraints, composed with the out-gassing fit (mirror refit_constrained):
     # nc penalty residuals (element-target)*w appended to the LM, w = CONSTRAINT_TIGHTEN / free_sig.
@@ -1954,7 +1869,7 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
     _obs_resid, _obs_jac, _ = _make_ng_residual(
         backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr, hA_phys,
         a_of_p=lambda p: ng.full_A(model, p[6:]), free_cols=free_idx,
-        col_scale=np.full(k, scale), m=m)
+        col_scale=scale, m=m)
     def resid(p):
         r = _obs_resid(p)
         if citems:
@@ -1979,173 +1894,44 @@ def refine_nongrav(fit, model="comet2", max_nfev=200, verbose=False,
     # fired, then the CLI --nongrav re-fits) -- seed from the 6-state only, A's from zero.
     p0 = np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)])
     # A caller with a KNOWN-GOOD full seed (6-state + A's) -- e.g. the web UI re-seeding a model from
-    # its own last-converged orbit -- passes it here to skip the profile-seed entirely and REPRODUCE
+    # its own last-converged orbit -- passes it here to REPRODUCE
     # that orbit (the LM starts AT the minimum). Still fully polished on the current mask, so it adapts.
+    if seed_state is None and "DT" in spec["params"]:
+        # DT moves nothing while the A's are zero: it starts from the converged A1-A3 solution
+        seed_state = _lift_nongrav_state(
+            refine_nongrav(fit, "comet3", max_nfev=max_nfev, revert_if_worse=False, mask=mask,
+                           profile_sigmas=False, asteroids=asteroids), model)
     if seed_state is not None:
         p0 = np.asarray(seed_state, float)
-        if p0.shape[0] != 6 + k:                       # wrong arity -> ignore, fall back to the seed grid
+        if p0.shape[0] != 6 + k:                       # wrong arity -> ignore it
             p0 = np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)])
             seed_state = None
-    # A RADIAL A1 is nearly degenerate with the semimajor axis -- both change only the orbital
-    # period -- so the joint (state, A1) LM started from A1=0 sits in the gravity corner of a curved
-    # narrow valley and never climbs it (and OVERSHOOTS to divergence when seeded off the ridge). We
-    # PROFILE A1 first: freeze it on a coarse grid, re-fit the 6-state at each, and seed the joint
-    # solve from the lowest-chi2 point -- already on the valley floor. This SEED is what reaches the
-    # minimum find_orb's "several full steps" descent finds. (Rescaling the A axes by their natural
-    # ~1-sigma size -- find_orb's adaptive derivative / MINPACK x_scale="jac" -- was measured to be a
-    # strict no-op here once the seed lands on the valley floor: byte-identical chi2 and iteration
-    # count, so it is not carried.)
-    #   By DEFAULT we seed only the A1-only inverse-square `srp` model -- the one whose degeneracy is
-    # acute enough that the un-seeded LM diverges. `radial_seed_all` widens the seed to EVERY model
-    # carrying a radial A1 (srp2/srp3 and the whole comet model sequence), which is what lets comet2 descend
-    # to its true out-gassing minimum (2026 NA1: gravity 0.68" -> comet2 0.48", srp 0.51"). It is opt-
-    # in (the CLI --nongrav / an explicit UI model choice pass it) because auto-discovery ALREADY
-    # delivers those models fine WITHOUT it -- most such fits are well-determined short arcs where the
-    # profile is pure wasted cost -- so paying the seed on every discovery delivery only slows the
-    # suite without changing an orbit. `profile_seed` is False on the discovery model-COMPARISON
-    # trials (profiling every candidate across the gated NEO population would multiply discovery cost
-    # several-fold; the winner is re-seeded at delivery). Default profile_seed True.
-    _seed_radial = (seed_state is None) and (
-        (0 in free_idx) if radial_seed_all else (free_idx == [0] and gr is ng.INVSQ_GR))
-    # `force_seed` PRE-EMPTS the keep-the-better radial-seed branch below rather than composing
-    # with it. The two grid the same axis, so running both would pay the profile twice for the
-    # same seed -- but the real reason is the diagnostics: only the rescue block records
-    # `rescue_chi2`, and force_seed's one caller (the delete-1 jackknife) reads that record to
-    # tell a coefficient that COLLAPSED to zero (evidence -- it stays in the cloud) from one
-    # that merely stalled there (not evidence -- dropped). Before this took precedence, an
-    # A1-only srp model routed force_seed through the branch below, came back with an empty
-    # diag, and every genuine collapse was discarded as an unexplained stall -- biasing the
-    # jackknife cloud away from zeros, i.e. inflating z, the phantom-hiding direction. The
-    # kept coefficient is the same either way when it is nonzero (measured on 2008 NA srp:
-    # identical A1 to 12 digits); only the zero-explanation routing differs.
-    _radial_branch = profile_seed and _seed_radial and not force_seed
+    # The solve starts with every coefficient at zero, and that is enough. A1 and A2 both trade against
+    # the semi-major axis along a narrow curved valley; with the state steps of
+    # force_assist.state_steps the LM follows it. Three further starts (a profile of A1 for every
+    # model, a profile of any coefficient that had not moved, find_orb's bounded full-step descent for
+    # the comet models) were tried against this one on 174 objects, 6 models each: one solve came out
+    # lower, by 0.9 in chi2, at 3 to 5 times the cost. They had been needed while the Jacobian's columns were wrong.
     result = least_squares(resid, p0, jac=jac, method="lm",
-                        xtol=tol, ftol=tol, max_nfev=max_nfev)
-    if _radial_branch:
-        # KEEP-THE-BETTER seed: also solve from the profile-seed and keep whichever chi2 is lower.
-        # The bare-p0 LM above sticks in the gravity corner for a state-degenerate radial A1 (srp:
-        # A1=0; srp2 on a longer arc: A1=A2=0 -- the web-UI "shows zero for both" bug), which the
-        # seed escapes; but on a well-determined multi-A model (srp3 here) the bare LM can reach a
-        # LOWER minimum than the seed lands on, so seeding unconditionally would regress it. Running
-        # both and keeping the lower-chi2 solution is never-worse than either alone. (The un-seeded
-        # branch -- discovery comparison trials, non-radial models -- is byte-identical to before.)
-        p0_seed = _profile_seed_radial(backend, t0,
-                                       np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)]),
-                                       scale, gr, tt, Rs, ra, dec, cosd, sra, sdec, m)
-        res_seed = least_squares(resid, p0_seed, jac=jac, method="lm",
-                                 xtol=tol, ftol=tol, max_nfev=max_nfev)
-        if float(np.sum(res_seed.fun**2)) < float(np.sum(result.fun**2)):
-            result = res_seed
-    # STALL RESCUE. A model carrying a free A1 or A2, seeded at zero, sits in the gravity
-    # corner of the A-vs-semimajor-axis valley: a radial A1 is near-degenerate with the period, and a
-    # transverse A2 IS a secular along-track drift, so both trade against `a`. The damped LM's first
-    # step is rejected and the trial returns A = 0.000e+00 EXACTLY, with chi2 bit-identical to
-    # gravity -- which the selection reads as "+0% gain, not justified" and declines. That is not a
-    # null: a fitted parameter that is exactly zero never moved. Found on 2008 NA (131 obs), which
-    # declined a Yarkovsky worth F=769 that way for twelve days while its 2-parameter srp2 trial
-    # escaped the same corner; then measured on the gate population (2000 objects, 2026-08-25):
-    # 6.5% of fits had at least one trial stall, radial (srp / srp2) three times as often as A2.
-    #
-    # The cure is the profile seed the delivered srp fit already uses -- freeze the axis on a coarse
-    # grid, re-fit the 6-state at each, start the joint LM from the lowest point, which is ON the
-    # valley floor -- walked outward from zero (see _profile_seed_axis). Profiling EVERY trial was
-    # measured several-fold slower on the gated population, so the rescue is gated on _cold_cornered,
-    # the same cheap one-eval stall signature the comet corrector uses: a trial whose LM moves
-    # normally pays nothing. Keep-the-better, so it can only lower a trial's chi2, never raise it.
-    # Comet g(r) models are excluded: they have their own full-step corrector below. `ng_diag`
-    # records what happened, because "+0% gain" from a coefficient that never moved and "+0% gain"
-    # from a coefficient that was determined to be zero are different findings and must stay
-    # distinguishable downstream (the discovery trace, a population sweep -- see _sweep.fit_one).
-    ng_diag = {}
-    if (seed_state is None and not _radial_branch and not citems
-            and gr is not ng.COMET_GR and any(ax in (0, 1) for ax in free_idx)):
-        chi2_cold = float(np.sum(result.fun**2))
-        zero_axes = [ng.A_AXES[ax] for j, ax in enumerate(free_idx) if result.x[6 + j] == 0.0]
-        ng_diag = {"stalled": len(zero_axes) == k, "zero_axes": zero_axes,
-                   "cornered": bool(_cold_cornered(result, _obs_resid, fit, k, m)),
-                   "status_cold": int(getattr(result, "status", -1)), "nfev_cold": int(getattr(result, "nfev", 0)),
-                   "chi2_cold": chi2_cold, "rescued": None}
-        if ng_diag["cornered"] or force_seed:
-            p_cold = np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)])
-            solved = {}                                # seed bytes -> LM result, this rescue only
-            for axis in free_idx:
-                if axis not in (0, 1) or (not force_seed and axis not in NONGRAV_RESCUE_AXES):
-                    continue
-                # One profile per axis per comparison, whichever models ask for it: the profile
-                # freezes THIS axis on the grid with every other A at zero and re-fits the 6-state,
-                # so srp2's A1 profile is srp's A1 profile and its A2 profile is yarkovsky's --
-                # the same fits, to the last bit. `rescue_cache` (one dict per _ng_evaluate) holds
-                # the physical (state6, A) best point so a nested model's rescue costs it two
-                # warm LMs instead of ~20 six-state fits (measured 3.4x on the whole fit).
-                ckey = (axis, id(gr))
-                if rescue_cache is not None and ckey in rescue_cache:
-                    st6, a_phys = rescue_cache[ckey]
-                    p0_ax = p_cold.copy(); p0_ax[:6] = st6; p0_ax[6 + free_idx.index(axis)] = a_phys / scale
-                    ng_diag.setdefault("profile_cached", []).append(ng.A_AXES[axis])
-                else:
-                    grid = A1_PROFILE_AMR_GRID * ng.SRP1AU if axis == 0 else A2_PROFILE_GRID
-                    p0_ax = _profile_seed_axis(backend, t0, p_cold, scale, gr, tt, Rs, ra, dec, cosd,
-                                               sra, sdec, m, axis=axis, grid_phys=grid,
-                                               slot=free_idx.index(axis), continue_from_zero=True,
-                                               early_stop=True,
-                                               zero_cache=(rescue_cache.setdefault("zero", {})
-                                                           if rescue_cache is not None else None))
-                    if rescue_cache is not None:
-                        rescue_cache[ckey] = (p0_ax[:6].copy(),
-                                              float(p0_ax[6 + free_idx.index(axis)]) * scale)
-                # The TIGHT tol, for the same reason the seeded-srp trial takes it: at the loose
-                # comparison tol the damped LM slides the profile seed straight back down to A = 0
-                # and the seed is wasted (see NONGRAV_INTERACTIVE_TOL). Only a stalled trial pays it.
-                # Two axes' profiles can hand back the SAME seed -- both minima at zero, which is
-                # the common null case -- and the LM is deterministic, so the second solve would
-                # repeat the first to the last bit. Reuse it.
-                skey = p0_ax.tobytes()
-                res_ax = solved.get(skey)
-                if res_ax is None:
-                    res_ax = solved[skey] = least_squares(
-                        resid, p0_ax, jac=jac, method="lm",
-                        xtol=min(tol, NONGRAV_INTERACTIVE_TOL),
-                        ftol=min(tol, NONGRAV_INTERACTIVE_TOL), max_nfev=max_nfev)
-                chi2_ax = float(np.sum(res_ax.fun**2))
-                ng_diag.setdefault("rescue_chi2", {})[ng.A_AXES[axis]] = chi2_ax
-                if chi2_ax < float(np.sum(result.fun**2)):
-                    result = res_ax
-                    ng_diag["rescued"] = ng.A_AXES[axis]
-        ng_diag["chi2"] = float(np.sum(result.fun**2))
-
-    # find_orb full-step corrector (COLD path only): the damped LM can stall in the gravity corner of
-    # a degenerate COMET model (2026 NA1 comet2 sticks at 0.62"). When the LM barely improved on the
-    # gravity residual (the stuck signature), run find_orb's bounded Gauss-Newton corrector from cold
-    # and KEEP THE BETTER -- it reaches the out-gassing minimum the LM misses (comet2 -> 0.49", near
-    # the 0.48" the ~5x-costlier radial seed reaches), yet being kept only when it wins it can never
-    # regress. Restricted to COMET g(r) models: it is the ONLY family the corrector ever helps -- on
-    # the radial-SRP srp/srp2 it just stalls in the same corner and keep-the-better discards it, so
-    # firing it there is pure wasted cost on the whole gated-NEO population (most of which carry no
-    # radial signal). Confining it to comet models means it runs only for genuine comet candidates
-    # (Tisserand <= 3.01, i.e. discover_comet_nongrav's gated set) plus an explicit --nongrav comet
-    # fit -- exactly where a stuck out-gassing signal might be hiding. Also skipped when radial-seeded
-    # (the seed already lands deeper), constrained, or when the LM already fit well (rms << gravity).
-    if (seed_state is None and not _radial_branch and not citems
-            and gr is ng.COMET_GR and _cold_cornered(result, _obs_resid, fit, k, m)):
-        def _a_phys(p):
-            A = [0.0, 0.0, 0.0]
-            for j, ax in enumerate(free_idx):
-                A[ax] = p[6 + j]
-            return A
-        p_cold = np.concatenate([np.asarray(fit._state, float)[:6], np.zeros(k)])
-        _, _, _ro0 = _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr,
-                                       np.empty(0), _a_phys, [], np.empty(0), m)
-        hA_nat = _adaptive_ng_hA(_ro0, p_cold, k, scale, m)
-        _, j_ph, ro_ph = _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr,
-                                           hA_nat, _a_phys, free_idx, np.ones(k), m)
-        p_corr, chi2_corr = _full_step_descent(ro_ph, j_ph, p_cold, arc_days)
-        if chi2_corr < float(np.sum(result.fun**2)):
-            # polish the corrector's basin with the scaled LM so `result` (and its Jacobian, used for the
-            # sigmas below) is a clean converged fit in the LM's units; keep it only if still better.
-            res_c = least_squares(resid, np.concatenate([p_corr[:6], p_corr[6:] / scale]), jac=jac,
-                                  method="lm", xtol=tol, ftol=tol, max_nfev=max_nfev)
-            if float(np.sum(res_c.fun**2)) < float(np.sum(result.fun**2)):
-                result = res_c
+                           xtol=tol, ftol=tol, max_nfev=max_nfev)
+    # A fitted coefficient that is exactly zero never moved: a stall, not a finding, and recorded.
+    zero_axes = [ng.A_AXES[ax] for j, ax in enumerate(free_idx) if result.x[6 + j] == 0.0]
+    ng_diag = {"stalled": len(zero_axes) == k, "zero_axes": zero_axes}
+    if force_seed and seed_state is None and not citems and gr is not ng.COMET_GR:
+        # the jackknife's second try (see _profile_seed_axis), keep-the-better; `rescue_chi2` tells
+        # _jackknife_unexplained_zeros that a zero left after this one is a collapse
+        seed_tol = min(tol, NONGRAV_INTERACTIVE_TOL)
+        for axis in (ax for ax in free_idx if ax in (0, 1)):
+            p0_ax = _profile_seed_axis(
+                backend, t0, p0, scale[0], gr, tt, Rs, ra, dec, cosd, sra, sdec, m, axis=axis,
+                grid_phys=A1_PROFILE_AMR_GRID * ng.SRP1AU if axis == 0 else A2_PROFILE_GRID,
+                slot=free_idx.index(axis))
+            res_ax = least_squares(resid, p0_ax, jac=jac, method="lm",
+                                   xtol=seed_tol, ftol=seed_tol, max_nfev=max_nfev)
+            chi2_ax = float(np.sum(res_ax.fun**2))
+            ng_diag.setdefault("rescue_chi2", {})[ng.A_AXES[axis]] = chi2_ax
+            if chi2_ax < float(np.sum(result.fun**2)):
+                result = res_ax
     # Delivery convergence: if the kept LM stopped at the max_nfev cap (status 0) rather
     # than at a minimum, warm-restart once from its own solution -- a close seed either
     # finishes in a few evals or proves the cap wasn't the obstacle. Keep the better; a
@@ -2191,7 +1977,7 @@ class _AsteroidForce(PinnedForce):
     `asteroids=` (forcemodel.PinnedForce pinned True) -- e.g. the delivery-time force model for
     a long-arc, belt-sampling non-gravitational orbit. ONE wrapper object stored in the
     delivered ctx rather than per-call-site threading, so everything that ctx reaches -- the
-    delivery LM's residuals and rescue profile, the radar joint's states sweep, the
+    delivery LM's residuals, the radar joint's states sweep, the
     residual/photometry rebuild, a later jackknife or web re-fit -- runs under ONE force model
     and cannot drift planets-only halfway through (which is exactly how 1862 Apollo's radar
     "fit" a trajectory 20-50 km off: the divergence is ~0.4" to the optical and hundreds of
@@ -2267,6 +2053,42 @@ def with_force_model(ctx, asteroids, fit=None):
     return ev2, ctx2
 
 
+def private_ctx(ctx, memo=None):
+    """A copy of a fit's ``ctx`` that shares nothing it can change with the original: what a
+    second user of a finished fit works on (the web's restored sessions).
+
+    EVERYTHING is carried, by deep copy -- the evaluator with the sigmas, prior and
+    non-gravitational terms it ended the fit with, the meta, the radar rows, and any key
+    added later, without being named here. Three things are not copied, for a reason each:
+    the force backend (pinned when the fit was made and never written to, so the copy
+    integrates in the same field), the observation records (read-only once fetched), and
+    the base sim, which the copy gets fresh so two users never step one simulation. Keys
+    ending in ``_cache`` are left behind. Rebuilding the evaluator from the observations
+    and copying back the state someone had listed lost, in turn, a station's widened sigmas
+    (2012 VP6), the screened perturber field (352870), the sigmas a re-solve is normalised
+    by (2016 GW221) and the radar rows.
+
+    ``memo`` is shared between the ctxs of one fit (its gravity baseline, its perturber
+    baseline, its delivered orbit), so what they share with each other -- one ctx behind two
+    orbits, the sigma arrays of two evaluators -- the copies share with each other too."""
+    import copy as _copy
+    memo = {} if memo is None else memo
+    if id(ctx) in memo:
+        return memo[id(ctx)]
+    backend = ctx["backend"]
+    memo[id(backend)] = backend
+    for o in ctx["obs"]:
+        memo[id(o)] = o
+    ev = ctx["ev"]
+    for base, epoch in ((ctx.get("fit_base"), ctx["epoch_tdb"]), (ev.base_sim, ev.t0)):
+        if base is not None and id(base) not in memo:
+            memo[id(base)] = backend.build_base_sim(epoch)
+    new = _copy.deepcopy({k: v for k, v in list(ctx.items())
+                          if not (isinstance(k, str) and k.endswith("_cache"))}, memo)
+    memo[id(ctx)] = new
+    return new
+
+
 def _field_for_arc(ctx, asteroids, fit=None):
     """``(used, note)``: the field every sweep of this ctx's orbit integrates in when
     `asteroids` is asked for (force_assist.covering_field over the observation times and the
@@ -2301,593 +2123,9 @@ def _field_for_arc(ctx, asteroids, fit=None):
 NONGRAV_ASTEROIDS_ARC_DAYS = 3650.0   # >10-year arcs: where the divergence outgrows the noise
 NONGRAV_ASTEROIDS_Q_MIN = 1.7         # aphelion reaches the belt (the perturbers' home)
 
-
-def _asteroids_detection_recheck(ctx, grav_fit, final, mask, model, N):
-    """The perturbed delivery's sharpest caveat, closed: on a gated (perturbed-delivery) object the DETECTION
-    was decided planets-only -- and the unmodeled perturber drift inflates the gravity
-    baseline's chi2, which is exactly the direction that manufactures justification. So a
-    belt-crossing decade arc could "detect a nongrav" that is really the missing perturbers.
-    Re-ask the ONE decisive question under the perturbed model: does the chosen model still
-    clear the BIC bar against a gravity baseline REFIT under the same physics? Costs one extra
-    6-state LM (the model side is the delivery fit itself, already perturbed). Returns
-    (record, still_justified); the caller records the number ALWAYS -- it is what a human
-    adjudicating a gated detection should read -- and reverts to gravity when it collapses,
-    mirroring the settle loop's own declined-retest path."""
-    import math
-    import pyroorb.nongrav as ng
-    from scipy.optimize import least_squares
-    ev = ctx["ev"]
-    backend = _AsteroidForce(ctx["backend"])
-    t0 = ctx["epoch_tdb"]
-    idx = np.flatnonzero(mask)
-    tt = ev.times_tdb[idx]; Rs = [ev.Robs[i] for i in idx]
-    ra, dec, cosd = ev.ra[idx], ev.dec[idx], ev.cosd[idx]
-    sra, sdec = ev.fit_sig_ra[idx], ev.fit_sig_dec[idx]
-    m = len(idx)
-    spec = ng.model(model)
-    resid, jac, _ = _make_ng_residual(backend, t0, tt, Rs, ra, dec, cosd, sra, sdec,
-                                      spec["gr"], np.empty(0),
-                                      a_of_p=lambda p: [0.0, 0.0, 0.0],
-                                      free_cols=[], col_scale=np.empty(0), m=m)
-    result = least_squares(resid, np.asarray(grav_fit._state, float)[:6], jac=jac,
-                        method="lm", xtol=1e-10, ftol=1e-10, max_nfev=200)
-    # Baseline floor: the gravity side must be the best gravity anyone demonstrated -- a
-    # stalled re-fit LM would inflate chi2_grav, which is the direction that fakes
-    # justification. The delivered orbit's own 6-state at A=0 is a free evaluation.
-    chi2_grav = min(float(np.sum(result.fun ** 2)),
-                    float(np.sum(resid(np.asarray(final._state, float)[:6]) ** 2)))
-    chi2_model = float(np.sum(np.asarray(final._res.fun) ** 2))
-    dp = len(spec["params"])
-    dbic = _dbic(chi2_grav, chi2_model, dp, N)
-    rec = {"chi2_grav": chi2_grav, "chi2_model": chi2_model, "dp": dp,
-           "dbic": round(dbic, 3), "margin": NONGRAV_BIC_MARGIN}
-    return rec, bool(dbic >= NONGRAV_BIC_MARGIN)
-
-
-def _ng_mask_recheck(ctx, sel2, reject_mask, max_nfev, verbose=False, comet=False):
-    """The settle's re-test scores gravity on the MODEL-chosen mask: the rejection round ran
-    under the candidate's own residuals, so an observation kept because the model absorbs it
-    (or dropped because gravity cannot) tilts the dBIC toward the model by construction. That
-    tilt is not hypothetical -- 2021 LW3 delivered yarkovsky at retest dBIC 16.1 whose honest
-    same-data margin is 12.4 (below the bar; one F51 obs costing gravity 12.9 chi2 but the
-    model only 9.6), and 2022 OC3 claimed 34.6 riding two model-kept observations worth 23
-    chi2 -- while the raw arcsec rms barely moved (0.407 vs 0.401), which is what a phantom
-    looks like.
-
-    So re-ask the ONE decisive question on data both sides accept: run the gravity-side
-    rejection to ITS own fixed point (auto_reject's redeem/reject hysteresis, <=3 rounds --
-    _final_reclaim's loop; verified to reproduce the pure-gravity pipeline's mask on the
-    diagnosis objects), intersect with the model's settled mask, refit BOTH sides on the
-    intersection, and require the same BIC margin there. Planets-only on both sides -- the
-    perturbed-baseline question is _asteroids_detection_recheck's, asked separately.
-
-    A DISPUTED observation (model mask keeps it, gravity's fixed point rejects it) is NOT
-    simply excluded -- that was the first cut of this recheck, and the suite caught it
-    amputating real signal: on 2003 BN4 gravity's own rejection clips 13+ observations that
-    fit yarkovsky at 0.1-1.3 sigma while gravity fails them at 4-22 sigma in coherent night
-    blocks (2010 VQ / 2004 JN1 / 2003 HM the same shape) -- those ARE the Yarkovsky evidence,
-    and an intersection scored the model without it (BN4's honest gain collapsed to ~0.5 chi2,
-    dBIC -4.8, a JPL-confirmed detection reverted). What separates that shape from the phantom
-    is measurable per obs: a disputed obs COUNTS for the model iff the model actually fits it
-    -- normalized residual under REDEEM_SIGMA (3.0), the redeem machinery's own "this obs
-    belongs" bar. LW3's disputed obs sits at 3.05 under the MODEL TOO (absorbed junk, not
-    explained signal); BN4's signal blocks sail under it. So the comparison runs on
-    (model-mask AND gravity-mask) plus the disputed obs the model genuinely holds, and only
-    both-sides-bad junk is left out of evidence.
-
-    On a RADAR object the verdict is recorded but never vetoes (`veto_suppressed`): the
-    optical-only trial's coefficient is provisional there -- 2003 HM's
-    retest trial holds the radar-less A2 (-1.88e-14, 6x under JPL), under which the signal
-    obs read ~3.1 sigma and every disputed obs looks unheld, while the delivered radar-joint
-    orbit fits them at 0.1-0.4 sigma -- and the radar joint that runs next is the strongest
-    same-data adjudicator there is. Vetoing pre-radar would drop the joint solve entirely,
-    which would drop radar exactly when a nongrav is active.
-
-    The mask comparison (Phase A) is skipped -- recorded, not vetoed -- when the fixed points
-    are identical (the retest already measured exactly that) and, as a backstop, when the
-    comparison mask still loses >20% of the model's observations. Phase B (the raw-visibility
-    floor, NONGRAV_MIN_RMS_GAIN) ALWAYS runs: on the same mask, the model must improve the
-    raw arcsec rms by the floor fraction -- the tell on 2021 LW3 and 2022 OC3, whose
-    weighted-chi2 margins rode tracklet-correlated systematics while the raw rms moved ~1.5%
-    (real detections on such arcs move it 6-42%). A leave-one-tracklet-out phase B was tried
-    first and WITHDRAWN: with honest refits it taxes arc SPARSENESS, not phoniness -- it
-    killed 2014 US7 (raw gain 14%, dBIC 45 on identical masks, i.e. real by every other
-    light) and 19 of 37 JPL-positive controls, because deleting the strongest tracklet of a
-    2-opposition arc removes a large share of one apparition's constraint no matter how real
-    the force is. Costs 2-3 gravity LM fits + one model fit, on the rare detection path only.
-    PYROORB_NG_MASK_RECHECK=0 disables (A/B + emergencies). Returns (record,
-    still_justified); the caller records ALWAYS and reverts on collapse with `rec["why"]`
-    naming which bar collapsed."""
-    import math
-    import pyroorb.arc_extend as ae
-    import pyroorb.nongrav as ng
-    if os.environ.get("PYROORB_NG_MASK_RECHECK", "1") == "0":
-        return {"skipped": "env"}, True
-    radar_pending = bool((ctx.get("meta") or {}).get("radar")
-                         and os.environ.get("PYROORB_RADAR", "1") != "0")
-    choice = sel2["choice"]
-    ev = ctx["ev"]
-    try:
-        model_mask = np.asarray(reject_mask, bool)
-        mask_g = model_mask.copy()
-        state = np.asarray(sel2["grav"]._state, float)[:6].copy()
-        st, _res = ev.fit(state, mask_g, thin=False, polish=True)
-        state = np.asarray(st, float)[:6]
-        for _ in range(3):
-            m2 = mask_g.copy()
-            rv = ae.auto_reject_within_arc(ev, m2, state)
-            if rv <= 0 or not (m2 ^ mask_g).any():
-                break
-            mask_g = m2
-            st, _res = ev.fit(state, mask_g, thin=False, polish=True)
-            state = np.asarray(st, float)[:6]
-        n_model = int(model_mask.sum())
-        rec = {"n_model": n_model, "n_grav": int(mask_g.sum()),
-               "margin": NONGRAV_BIC_MARGIN}
-        dp = len(ng.model(choice)["params"])
-        trial_fit = sel2["models"][choice]["fit"]
-        trial_rows = trial_fit.residuals()
-
-        def _msig(i, rows):
-            r = rows[i]
-            return float(np.hypot(r["d_ra_arcsec"] / ev.sig_ra[i],
-                                  r["d_dec_arcsec"] / ev.sig_dec[i]))
-
-        def _revert(why):
-            rec["why"] = why
-            if radar_pending:                  # the radar joint adjudicates; see docstring
-                rec["veto_suppressed"] = "radar pending"
-                return rec, True
-            return rec, False
-
-        # --- Phase A: the honest-mask comparison. Skipped (recorded) when it would only
-        # repeat the retest's own numbers, or under the divergence backstop.
-        both = model_mask & mask_g
-        disputed = np.flatnonzero(model_mask & ~mask_g)
-        kept = 0
-        for i in disputed:
-            # A disputed obs testifies for the model only if the model genuinely holds it
-            # (normalized residual under the redeem bar); both-sides-bad junk stays out.
-            # A non-finite residual (degenerate/zero sigma, a bad row) is UNMEASURABLE, not
-            # a demonstrated hold -- it must not default to "kept for the model", or the
-            # recheck this obs is meant to inform gets inflated evidence in exactly the
-            # case it can least trust.
-            ms = _msig(i, trial_rows)
-            if np.isfinite(ms) and ms < ae.REDEEM_SIGMA:
-                both[i] = True
-                kept += 1
-        if disputed.size:
-            rec["disputed"] = int(disputed.size)
-            rec["disputed_kept"] = kept
-        n_both = int(both.sum())
-        rec["n_both"] = n_both
-        grav_cmp = model_cmp = None
-        if not (model_mask ^ both).any():
-            rec["skipped"] = ("masks agree" if not (model_mask ^ mask_g).any()
-                              else "model holds every disputed obs")
-            both = model_mask
-        elif n_both < 0.8 * n_model:
-            rec["skipped"] = "mask divergence"  # backstop; see docstring
-            both = model_mask
-        else:
-            st_b, res_b = ev.fit(state.copy(), both, thin=False, polish=True)
-            grav_cmp = _build_orbit(ctx, st_b, both, res_b, None)
-            N2 = grav_cmp.n_resids()
-            model_cmp = refine_nongrav(grav_cmp, choice, mask=both, max_nfev=max_nfev,
-                                       revert_if_worse=False, profile_sigmas=False,
-                                       seed_state=_lift_nongrav_state(trial_fit, choice))
-            chi2_m = model_cmp.rms_normalized() ** 2 * N2
-            # Baseline floor: a stalled gravity re-fit inflates chi2_g, faking margin -- the
-            # model orbit's own 6-state at A=0 is a free demonstration of what gravity can do
-            chi2_g = min(grav_cmp.rms_normalized() ** 2 * N2,
-                         float(ev.rms_norm(np.asarray(model_cmp._state, float)[:6], both)
-                               ** 2 * N2))
-            dbic = _dbic(chi2_g, chi2_m, dp, N2)
-            rec.update(chi2_grav=round(chi2_g, 3), chi2_model=round(chi2_m, 3), dp=dp,
-                       dbic=round(dbic, 3))
-            if dbic < NONGRAV_BIC_MARGIN:
-                return _revert(f"dBIC {dbic:.1f} on shared data -- the justification rode "
-                               "on the model-chosen mask")
-
-        # --- Phase B: the raw-visibility floor. BIC counts weighted chi2
-        # wherever it comes from, so a tracklet-correlated systematic on a few tight-sigma
-        # obs can buy the whole margin while the arc's raw rms moves ~1.5% (2021 LW3,
-        # 2022 OC3) -- a real detection on these arcs moves it 6-42%. Same-mask raw gain,
-        # from the Phase A refits when they ran, else from the retest's own numbers.
-        if grav_cmp is not None:
-            # the same baseline floor in the raw currency: gravity's rms is the best demonstrated
-            rms_g = min(grav_cmp.rms_residual(),
-                        float(ev.rms_arcsec(np.asarray(model_cmp._state, float)[:6], both)))
-            rms_m = model_cmp.rms_residual()
-        else:                                  # comparison == the retest's own mask + fits
-            rms_g, rms_m = sel2["rms0"], sel2["models"][choice]["rms"]  # (baseline-floored upstream)
-        gain = (rms_g - rms_m) / rms_g if rms_g and rms_g > 0 else 0.0
-        rec["rms_gain"] = round(gain, 4)
-        # COMET path only: the 8% floor was calibrated on seven asteroids
-        # and yields to an OVERWHELMING same-data margin -- the level the jackknife leg already
-        # treats as beyond overturning. On a dense comet arc the thrust bends the whole arc,
-        # so the raw rms moves little while gravity has to clip the arc's ends to cope: 2I
-        # gains 5.2% raw at dBIC 584, where the phantom the floor exists for (2022 OC3, an
-        # asteroid) gains 5.6% riding a claimed 34.6. Phase A's shared-data dBIC when it ran,
-        # else the retest's own margin.
-        if comet and gain < NONGRAV_MIN_RMS_GAIN:
-            shared = rec.get("dbic")
-            if shared is None and sel2.get("chi2_0") and sel2.get("N"):
-                shared = _dbic(sel2["chi2_0"], sel2["models"][choice]["chi2"], dp,
-                               sel2["N"])
-            if shared is not None and shared >= NONGRAV_JK_SKIP_FACTOR * NONGRAV_BIC_MARGIN:
-                rec["rms_floor_yielded"] = round(float(shared), 3)
-                return rec, True
-        if gain < NONGRAV_MIN_RMS_GAIN:
-            return _revert(f"raw rms gain {100 * gain:.1f}% < {100 * NONGRAV_MIN_RMS_GAIN:.0f}% "
-                           f"({rms_g:.3f}\" -> {rms_m:.3f}\" on the same mask) -- the model "
-                           "explains nothing visible")
-        return rec, True
-    except Exception as ex:                    # a recheck that cannot run must not veto
-        return {"skipped": f"{type(ex).__name__}: {ex}"[:120]}, True
-
-
-def _nongrav_asteroids_gate(fit):
-    """Should this orbit's non-gravitational DELIVERY carry the 16 asteroid perturbers?
-    True iff the arc is long enough and the aphelion belt-sampling enough for the
-    planets-only divergence to matter, AND the ASSIST backend + sb441-n16 kernel are
-    actually available. PYROORB_NG_ASTEROIDS=0 disables (A/B + emergencies)."""
-    if os.environ.get("PYROORB_NG_ASTEROIDS", "1") == "0":
-        return False
-    try:
-        ctx = getattr(fit, "_ctx", None) or {}
-        if not hasattr(ctx.get("backend"), "helio_states_multi"):
-            return False                       # rebound fallback: no perturber support
-        import pyroorb.force_assist as _fa
-        if not _fa.asteroids_available():
-            return False
-        if fit.arc_length_days() < NONGRAV_ASTEROIDS_ARC_DAYS:
-            return False
-        Q, _sig = fit.aphelion_distance()
-        return Q is not None and float(Q) > NONGRAV_ASTEROIDS_Q_MIN
-    except Exception:
-        return False
-
-
-# Perihelion gate. Yarkovsky is a transverse 1/r^2 force, so its secular along-track drift per
-# unit A2 scales as 1/(a^3 (1 - e^2)) and is earned near perihelion: an eccentric NEO with a
-# above 2 au drifts as fast as a circular orbit at 1.6 au (2015 KJ19, a = 2.08, q = 0.53,
-# sits exactly there). A semi-major-axis cut therefore shut out real detections: of JPL's 566
-# published A2 at SNR >= 3, a < 1.6 admits 507 (90%), q < 1.3 admits 565 (the one left out is
-# 362P, an active object the comet path owns). 1.4 sits a little past the NEO boundary as
-# margin. The bars below were calibrated inside a < 1.6; the eccentric and Amor objects this
-# gate adds are judged by the same bars.
-NONGRAV_Q_MAX_AU = 1.4      # perihelion gate (the drift is earned near perihelion)
-NONGRAV_MIN_OPP  = 2        # multi-apparition gate (drift must accumulate across oppositions)
-# Model selection works on the WEIGHTED chi2 (sum of normalized residuals^2), not the raw-arcsec
-# rms. Raw rms is noise-floor dominated, so it badly understates a real drift -- 2009 OS5's
-# Yarkovsky cuts chi2 nearly in half (179->92, a 49% drop) yet moves the raw rms only +9%, which
-# fell under the old flat 10% raw-rms floor and stranded a clear (z=14, JPL-confirmed) detection.
-# A model must clear TWO bars: (1) a nested F-test on the chi2 drop vs gravity (the added A's are
-# statistically warranted) AND (2) a real EFFECT SIZE -- a >=NONGRAV_CHI2_GAIN fractional chi2
-# reduction.
-#
-# HISTORICAL, AND ITS CONTROL WAS WRONG (superseded 2026-08-27 -- selection is BIC
-# now, see NONGRAV_BIC_MARGIN; this block survives only to explain the constants the comet model sequence
-# still uses). The argument was that the effect-size bar is load-bearing because with long arcs
-# even a 1-2% chi2 drop is "significant" by F-test/AIC/BIC, citing control 2002 NV16 (F=132,
-# p=3e-29 on a +9% chi2 / +1.7% raw drop) as significance manufacturing a nongrav on a
-# gravity-only object. 2002 NV16 IS NOT GRAVITY-ONLY. JPL publishes A2 = -2.33620767306597e-14
-# +/- 4.318e-15 au/day^2 for it (363305), and the BIC rule that replaced this floor fits
-# -2.266e-14 +/- 3.8e-15 on the same 8226-day arc -- 0.12 sigma agreement. The floor was not
-# holding back a phantom, it was suppressing a real detection, which is the same thing it did to
-# 2003 HM and Bennu. Note also the direction: under the null with independent errors a spurious
-# parameter buys dchi2 ~ chi2(dp) REGARDLESS of N, so it is the FRACTIONAL bar that scales wrongly
-# (chi2 grows with N, so a fixed fraction demands ever more from the long arcs where a Yarkovsky
-# is most detectable) -- which is exactly the population it was refusing.
-# The effect-size GAP sets the bar: genuine Yarkovskys run from ~13% (2015 XF261) up
-# past 49% (2009 OS5), while gravity-only objects that reach selection mostly give <=2% -- but a
-# low-q IEO with strong un-modeled dynamics (163693 Atira, JPL gravity-only) can absorb up to
-# ~8% into a spurious A2 on the first pass. 10% sits above that worst-case true-negative (with
-# margin) and below the weakest real, so a near-FP like Atira fails the bar outright instead of
-# only being caught later by the post-rejection re-test (defense in depth + it avoids paying for
-# the extra rejection round on every such object). Model choice applies a physical prior: in this
-# low-q multi-opposition regime the secular trend is Yarkovsky's (A2) signature, so A2-only wins
-# whenever justified and the radial-SRP A1 / A1+A2 models are a fallback (see _ng_choice) -- this
-# blocks the SRP<->Yarkovsky mis-attribution (e.g. 2008 DB, where a degenerate A1 would otherwise
-# edge out the clean Yarkovsky).
-# 0.15, not the 0.10 that the GATED regime used. Removing the systematic-trend pre-screen lets
-# every a<1.6 multi-opp object reach the selection, which shifts the gravity-only control chi2
-# distribution UP, so the old 0.10 leaks marginal fires. On a 150-object broad no-A2 NEA sweep:
-# 0.10 -> 4.7% fire, 0.15 -> 2.0% (3/150). 0.15 trades a touch of that ~2% rate (the
-# accepted ceiling) for recovering 41/46 detectable JPL Yarkovskys -- +23 over the gated 18,
-# i.e. the false-negative rate on detectable objects drops 61% -> 11%. The three 0.15 "fires"
-# (2022 AV4, 2014 QS295, 2012 JR4) are NOT noise: chi2-gain 18-20%, z~5, physically plausible
-# A2 on well-observed multi-opp NEOs JPL happens to fit gravity-only -- most likely real
-# Yarkovskys JPL simply hasn't solved for, not engine artifacts (the EXTREME low-q strong-GR
-# class, where a force-model deficiency would bite, fired 0/30).
-NONGRAV_CHI2_GAIN  = 0.15   # required fractional weighted-chi2 reduction (effect size)
-NONGRAV_FTEST_ALPHA = 0.05  # nested F-test significance for the added nongrav parameter(s)
-# Detection significance required to REPORT the nongrav -- the cut that makes our fire/no-fire
-# match JPL's published Yarkovsky catalog (i.e. emulate JPL: report a nongrav iff JPL would).
-# Significance is sqrt(F) from the nested F-test (the chi2-drop t-statistic), NOT |A|/sigma from
-# the linearized covariance: the latter is unreliable when the Jacobian is ill-conditioned (e.g.
-# 2007 XB23 cuts chi2 70% with F=76 -- sqrt(F)=8.7 -- yet its covariance gives a spurious z=0.6,
-# which a raw-z cut would wrongly reject). Calibrated on the JPL a<1.6 A2 population: all real
-# detections clear sqrt(F)>=5.6, while the moderate-significance objects JPL fits gravity-only --
-# the ones we'd otherwise "discover" (2022 AV4, 2014 QS295, 2012 JR4) -- sit at sqrt(F) 5.0-5.2.
-# A 5.5 cut separates them: drops those three (control fire rate 2.0% -> 0%) at no cost to the
-# real detections. (The effect-size bar still guards the large-N significant-but-trivial case.)
-NONGRAV_MIN_Z      = 5.5    # min sqrt(F) significance to report (matches JPL's detection bar)
-NONGRAV_SRP2_A1_Z  = 7.0    # to UPGRADE a justified Yarkovsky (A2) to the A1+A2 model, the radial
-                            # A1 must be INDEPENDENTLY significant at this marginal z in the joint
-                            # fit (not just lower the joint chi2 -- a degenerate A1 can do that).
-                            # Set well above the degenerate cases (2008 DB A1z~4.3, 2011 CL50 ~2.4)
-                            # and below the genuine SRP+Yarkovsky 2009 BD (A1z~11). See _ng_choice.
-NONGRAV_DROP_WORST = 2      # worst-residual obs masked OFF before the model comparison
-NONGRAV_DISCOVER_NFEV = 40  # LM cap for the model-comparison fits DURING auto-discovery (not the
-                            # direct UI refine_nongrav, which keeps the full budget). A poorly-
-                            # constrained candidate (e.g. one A-term on a NEO) can grind to the old
-                            # 200 cap WITHOUT converging (status=0) while contributing nothing the
-                            # selection uses; the well-determined models converge in <=21 evals, so
-                            # 40 leaves ample margin. 2011 CL50's discovery: ~15s -> ~5s, result
-                            # unchanged; XB23-class fits (all converge in <20) are untouched.
-NONGRAV_DISCOVER_TOL = 1e-7  # LM xtol/ftol for the model-COMPARISON trials only. The selection
-                            # statistic (weighted-chi2 gain / sqrt(F)) settles in ~5 evals, but at
-                            # the tight 1e-10 the LM keeps taking sub-decision-relevant steps to the
-                            # nfev cap. Loosening to 1e-7 leaves every decision unchanged (Bennu/VD32/
-                            # 2018 KL still decline; 2003 BN4 / 2011 CL50 / 2009 OS5 still fire; 2008
-                            # DB still picks a clean A2-only Yarkovsky over the degenerate A1+A2) while
-                            # ~halving discovery on the common decline path (Bennu 3.8s->1.7s). The cut
-                            # is calibrated to 2008 DB's fine SRP<->Yarkovsky chi2 margin: 1e-6 corrupts
-                            # that ranking (it declines) and 1e-4 drops BN4 outright, so 1e-7 is the
-                            # loosest safe value. The CHOSEN model is re-fit at the tight default before
-                            # delivery, so an APPLIED nongrav orbit keeps full precision. Selection stays
-                            # ungated by systematics -- this changes only the LM budget, not the criteria.
-# BIC selection. A nongrav model is justified when its Bayesian Information Criterion
-# improves on gravity by NONGRAV_BIC_MARGIN -- dBIC = (chi2_grav - chi2_model) - dp*ln(N), where dp
-# is the added coefficient count. This subsumes the two hand-set floors below (NONGRAV_CHI2_GAIN,
-# NONGRAV_MIN_Z) with ONE principled bar and removes their N-dependence (a fractional chi2 cut means
-# something different on 30 residuals than on 1200; ln(N) is exactly that correction). Margin 15 is
-# "very strong" on the Kass-Raftery scale and, scored against JPL's published Yarkovskys on the gate
-# population, lifts recall 67% -> 86% (recovers 2003 HM and Bennu, which the 0.15/5.5 floors refuse)
-# at ~+1 real false positive. The old floors are kept as constants for the comet model sequence / reference.
-NONGRAV_BIC_MARGIN = 15.0
-
-def _dbic(chi2_ref, chi2_trial, dp, N):
-    """dBIC = (chi2_ref - chi2_trial) - dp*ln(N): the evidence for a model with ``dp`` more
-    parameters than the reference, on the SAME N residuals -- the one bar every
-    non-gravitational selection is decided against (>= NONGRAV_BIC_MARGIN). Written ONCE
-    so every deciding site shares one N floor. The floor is N >= 2 (ln 1 = 0
-    would charge nothing for a parameter; N is a residual count, never below 2 on a fit
-    that exists) and ``None`` for N is that floor too."""
-    return (float(chi2_ref) - float(chi2_trial)) - dp * math.log(max(float(N or 2), 2.0))
-
-
-# Second bar on discovery: an AUTO-DISCOVERED nongrav must also
-# improve the raw arcsec rms on the same mask by this fraction -- "does it actually explain
-# anything you can see". BIC keeps significance; this keeps visibility; radar overrides both
-# (an optical trial's coefficient is provisional on a radar object -- 2003 HM's real signal
-# needs the joint solve, and the dense mega-arcs whose real signal is raw-invisible -- 65717
-# 0.0%, Ryugu 0.5% -- are all radar objects, so the suppression IS the dense exemption).
-# The 8% sits where the measured distributions put seven hand-adjudicated object-level verdicts,
-# all reproduced exactly: phantoms 2021 LW3 2.0% / 2022 OC3 5.6% below it; real 2003 HM
-# 11.7% / 2014 US7 14.3% / 2004 JN1 43% / 2003 BN4 68% / 2010 VQ 77% above it. Any floor in
-# 6-11% does that; 8% is the middle. The measured price, accepted by design: ~26
-# of 42 low-dBIC-tail JPL-published positives fall below 8% -- detections that cannot be
-# seen in the data we fit; their values remain reachable through the forced leg, and every
-# revert records its gain. PYROORB_NG_MASK_RECHECK=0 disables the whole recheck.
-NONGRAV_MIN_RMS_GAIN = 0.08
-
-# The unified delivered verification's jackknife leg is paid only in the marginal
-# band -- necessity dBIC under this multiple of the margin. 16 capped delete-1 refits cannot
-# plausibly overturn dBIC >= 60 (and the concentration-carried route to a FAKE overwhelming
-# margin is already closed by the shared-mask and raw-visibility bars), while in [15, 60) the jackknife is the one
-# instrument that sees a tracklet-correlated systematic no likelihood quantity can.
-NONGRAV_JK_SKIP_FACTOR = 4.0
-
-# The per-model fields kept on the discovery record (`compare` / `compare_cold` / `retest`). One
-# tuple so the three views cannot drift apart -- they are read side by side.
-_NG_COMPARE_KEYS = ("rms", "chi2", "chi2_gain", "F", "pval", "ftest_ok", "z", "phys_ok",
-                    "params", "diag")
-
-NONGRAV_INTERACTIVE_TOL = 1e-8  # LM xtol/ftol for the SEEDED-SRP discovery comparison trial
-                            # (the one armed radial trial in _ng_evaluate). It is an intermediate
-                            # tol chosen on CONVERGENCE grounds: tight enough that the profile-seed
-                            # stays on the valley floor (at the looser NONGRAV_DISCOVER_TOL the
-                            # damped LM slides a state-degenerate A1 back down to 0 -- the seed is
-                            # wasted and the trial reads +0%), but looser than the 1e-10 delivery
-                            # default (a throwaway fire/no-fire decision, not a delivered orbit;
-                            # the CHOSEN model is re-fit at the tight default before delivery).
-                            # (The web UI no longer uses this -- an interactive model switch runs
-                            # at the tight default so it reproduces the auto fit; see 5e56b06.)
-
-# A1 = radial SRP (1/r^2); A2 = transverse Yarkovsky (1/r^2); A1+A2 = the two together.
-_NG_TRIALS = (("srp", ("A1",)), ("yarkovsky", ("A2",)), ("srp2", ("A1", "A2")),
-              ("srp3", ("A1", "A2", "A3")))
-
-# The srp3 step is FITTED only when the best 1-2 axis trial is still sigma-strained -- its
-# normalized rms above this after explaining what it can. A normal delivery sits at 0.4-0.7;
-# 2009 HC's A2-only yarkovsky sat at 0.958 because the object's real signal has an
-# OUT-OF-PLANE component (A3 marginal z=35, chi2 432 -> 152, rms 0.762" -> 0.407") that no
-# 2-axis model can express -- systematics visible by eye in the residuals. Gating the step on
-# the strain keeps the discovery cost at three trials for the ~99% of objects a 1-2 axis
-# model already explains (see _srp3_continue).
-NONGRAV_SRP3_STRAIN = 0.85
-
-
-def _srp3_continue(out, key):
-    """continue_fn for the asteroid model sequence: everything runs eagerly except the srp3 step,
-    which is fitted only when the best model so far is still strained (its normalized rms
-    above NONGRAV_SRP3_STRAIN -- unexplained systematics remain). Judges the SUB-models'
-    strain by construction: it is consulted before srp3 is fitted, so a settle round where
-    srp3 cleaned the mask still re-fits it (the 1-2 axis trials stay strained on the signal
-    the mask kept).
-
-    STANDS DOWN on a radar object -- the same principle as _ng_mask_recheck's
-    veto_suppressed: an optical-only trial's coefficients are provisional there, and
-    the strain this step keys on is exactly what the radar joint resolves. 2003 HM is the
-    case: its radar-less A2 sits 6x low, the signal obs misfit, and an optical srp3 absorbs
-    the leftovers into a z=12 'A3' -- stealing a validated radar-anchored Yarkovsky. A radar
-    object whose TRUE family needs A3 has no known example (JPL: 2 comets); revisit if the
-    radar joint itself ever shows this strain."""
-    if key != "srp2":
-        return True
-    N = out.get("N") or 0
-    if not N:
-        return False
-    try:
-        meta = (out.get("grav")._ctx or {}).get("meta") or {}
-        if meta.get("radar") and os.environ.get("PYROORB_RADAR", "1") != "0":
-            return False
-    except Exception:
-        pass
-    best = min((d["chi2"] for d in out["models"].values() if d.get("fit") is not None),
-               default=float("inf"))
-    best = min(best, out.get("chi2_0", float("inf")))
-    return bool(best / N > NONGRAV_SRP3_STRAIN ** 2)
-
-
-def _asteroid_phys_ok(f, axes):
-    """Physical-plausibility test for the asteroid Yarkovsky/SRP family: a loose flat area/mass
-    ceiling on the radial A1. This is the SELECTION guard; it is deliberately generous so discovery
-    still PICKS an SRP model for high-area/mass outliers (rocket bodies, dark comets).
-
-    The transverse A2 is deliberately NOT gated here. A size-aware Yarkovsky ceiling
-    is a statement about an ASSUMED diameter -- H via an assumed albedo, uncertain by a factor of a
-    few -- and using it to veto a detection lets a soft size prior overrule the astrometry. 2008 NA
-    is the case: A2 = -4.4e-12 against a ceiling of ~1.2e-12 at H=23.8, yet the detection is
-    z=5.6 with a 22-40% chi2 gain and it takes the fit from 94/131 @ 0.951" to 117/131 @ 0.829".
-    A body ~25 m rather than the assumed ~40 m clears the ceiling outright, and a genuinely
-    non-thermal (outgassing / dark-comet) A2 is exactly the kind of object worth SEEING rather
-    than silently declining. So it stays REPORTED and never blocks: ng.nongrav_physical_warnings
-    raises "A2 exceeds the size-aware Yarkovsky ceiling for this body" on the delivered orbit --
-    the same advisory treatment the sharper H-aware implied-density check on A1 already gets --
-    and the user judges it. The statistical gates remain the sole arbiters of whether a term fires
-    -- those are the BIC bar (NONGRAV_BIC_MARGIN) and the nested F-test, not the
-    chi2-gain / NONGRAV_MIN_Z floors this sentence used to name.
-
-    The SIGN of A1 is a different matter from its size. A negative A1 is
-    a radial acceleration TOWARD the Sun, and neither mechanism the model stands for can produce
-    one: solar radiation pressure pushes outward, and so does out-gassing (the Marsden A1 is the
-    sunward-side sublimation recoil). A 6-sigma coefficient with an impossible sign is therefore
-    not a weak detection to be reported with a caution -- it is the model absorbing something else
-    (a station's catalogue bias, a timing offset, a pre-Gaia apparition), and selecting it ships a
-    systematic as physics. 2008 NA is the case: once the srp2 trial CONVERGED (stall rescue) it beat
-    yarkovsky by 120 in BIC with A1 = -8.4e-11 at z=6, and the A2-ceiling tie-break picked it. So a
-    negative A1 fails selection; the size test stays as loose as ever, and the delivered orbit's
-    advisory (nongrav_physical_warnings) still names a negative A1 when an explicit --nongrav /
-    UI fit asks for one.
-
-    The default for _ng_evaluate (the comet path supplies _comet_phys_ok instead)."""
-    import pyroorb.nongrav as ng
-    if "A1" not in axes:
-        return True
-    a1 = f.nongrav_params.get("A1", 0.0)
-    return a1 > 0.0 and ng.a1_is_plausible(a1)
-
-
-def _ng_choice(models, out=None):
-    """Pure model-selection rule (no fitting). `out` (the _ng_evaluate result, unused here) is
-    accepted only so this shares the generic choice_fn(models, out) signature with the comet
-    model sequence. `models` maps each trial key to a dict with keys:
-    chi2 (weighted chi2 of the fit), chi2_gain (fractional chi2 reduction vs gravity, 0..1),
-    ftest_ok (the nested F-test vs gravity is significant at NONGRAV_FTEST_ALPHA), phys_ok (all
-    params physically plausible). Returns the justified model key or None. A model is justified iff its BIC improves on
-    gravity by NONGRAV_BIC_MARGIN AND ftest_ok AND phys_ok. dBIC = (chi2_grav -
-    chi2_model) - dp*ln(N); this ONE principled bar subsumes the old hand-set floors
-    (NONGRAV_MIN_Z, and NONGRAV_CHI2_GAIN as a justification floor -- both kept as the fallback for
-    a caller that passes no gravity baseline; note NONGRAV_CHI2_GAIN is NOT retired, it still
-    decides the srp2 upgrade via `_beats` on every call)
-    and removes their N-dependence. Scored against JPL's published Yarkovskys on the gate population
-    it lifts recall 67% -> 86% (recovers 2003 HM and Bennu, refused by the floors) at ~+1 false positive.
-
-    PHYSICAL PRIOR (this regime is q<1.4, multi-opposition asteroids): the gate-triggering signal
-    is a SECULAR residual trend that accumulates over revolutions -- which is the signature of the
-    transverse Yarkovsky term A2. A RADIAL SRP (A1) produces no secular semi-major-axis drift, so
-    it cannot create that signal; a fitted A1 is partly degenerate with A2 and mostly just absorbs
-    systematics (the SRP<->Yarkovsky mis-attribution). So whenever the A2-only model is justified
-    it WINS -- UNLESS the radial A1 is *also* independently, strongly detected (a genuine
-    SRP+Yarkovsky object), in which case the A1+A2 model is reported so BOTH terms are recovered.
-    A1 / A1+A2 are otherwise considered only as a fallback when Yarkovsky is not justified."""
-    import pyroorb.nongrav as ng_mod
-    def _sig(k):                                  # sqrt(F): the chi2-drop significance (robust)
-        F = models[k].get("F") or 0.0
-        return math.sqrt(F) if F > 0 else 0.0
-    # BIC justification: dBIC over gravity >= NONGRAV_BIC_MARGIN, and physically plausible.
-    # ftest_ok kept as a mild sanity floor (a model BIC-justified but F-insignificant would be odd).
-    _chi2_0 = (out or {}).get("chi2_0"); _N = (out or {}).get("N")
-    def _dbic_over_gravity(k):
-        if _chi2_0 is None or not _N or _N <= 0:
-            return None
-        dp = len(ng_mod.model(k)["params"])          # coefficients this model adds over gravity
-        return _dbic(_chi2_0, models[k]["chi2"], dp, _N)
-    def _justified(k):
-        d = _dbic_over_gravity(k)
-        if d is None:                                # no baseline available -> fall back to the floors
-            return (models[k]["chi2_gain"] >= NONGRAV_CHI2_GAIN and models[k]["ftest_ok"]
-                    and models[k]["phys_ok"] and _sig(k) >= NONGRAV_MIN_Z)
-        return d >= NONGRAV_BIC_MARGIN and models[k]["ftest_ok"] and models[k]["phys_ok"]
-    just = {k: _justified(k) for k in models}
-    def _beats(a, b): return (b - a) / b >= NONGRAV_CHI2_GAIN if b and b != float("inf") else False
-    # UPGRADE a justified pick to the full 3-axis model, same shape as the srp2 upgrade below
-    # PLUS the raw-visibility discipline: srp3 must be BIC-justified (dp=3), decisively beat
-    # the pick on chi2, carry an independently-determined NEW axis (marginal z over
-    # NONGRAV_SRP2_A1_Z -- not just a joint-chi2 drop a degenerate axis could buy), AND improve
-    # the PICK's raw arcsec rms by NONGRAV_MIN_RMS_GAIN on this same mask. The
-    # fourth clause is the same floor _ng_mask_recheck applies to every detection, aimed at the upgrade
-    # comparison: weighted chi2 and a formal marginal z are exactly the currencies a
-    # tracklet-correlated systematic can buy, raw visibility is not. The step is rarely even
-    # fitted (_srp3_continue); when it is, this is 2009 HC's shape -- an out-of-plane A3 at
-    # z=35 no 2-axis model can express, srp3 47% visibly better than the sigma-strained
-    # A2-only pick -- while 2007 EG's strained arc offered an srp3 that cleared the first
-    # three clauses yet barely moved the raw rms, and upgrading it stole a solid Yarkovsky.
-    def _srp3_upgrade(cur):
-        m3 = models.get("srp3")
-        if not (m3 and just.get("srp3") and _beats(m3["chi2"], models[cur]["chi2"])):
-            return None
-        new_axes = set(ng_mod.model("srp3")["params"]) - set(ng_mod.model(cur)["params"])
-        z3 = m3.get("z") or {}
-        if max((z3.get(a, 0.0) for a in new_axes), default=0.0) < NONGRAV_SRP2_A1_Z:
-            return None
-        rms_cur, rms_3 = models[cur].get("rms"), m3.get("rms")
-        if not rms_cur or rms_3 is None or (rms_cur - rms_3) / rms_cur < NONGRAV_MIN_RMS_GAIN:
-            return None
-        return "srp3"
-    if just["yarkovsky"]:
-        # UPGRADE to A1+A2 only when the radial term is independently, strongly significant: its
-        # MARGINAL z in the joint fit clears NONGRAV_SRP2_A1_Z *and* adding it decisively beats
-        # A2-only on chi2. The marginal-z gate (not chi2 alone) is what separates a real SRP+Yark
-        # object (2009 BD: A1 z~11, both terms recovered near JPL) from a DEGENERATE A1 that lowers
-        # the joint chi2 without being independently determined (2008 DB A1 z~4.3, 2011 CL50 ~2.4).
-        a1z = (models.get("srp2", {}).get("z") or {}).get("A1", 0.0)
-        # The size-aware A2 ceiling no longer VETOES a Yarkovsky detection (by design: see
-        # _asteroid_phys_ok -- a soft size prior must not overrule the astrometry). It still gets to
-        # break a CHOICE BETWEEN TWO JUSTIFIED MODELS, which is a different question: when A2-only
-        # wants a coefficient beyond what a body of this size can plausibly produce thermally, and
-        # a richer model explains the SAME data decisively better, the richer model is the better
-        # description whether or not its A1 is independently pinned. 2026 NA1 is the case -- A2-only
-        # asks for +8.3e-12 at rms 0.886" while A1+A2 reaches 0.530" (chi2 325 -> 81), and its A1's
-        # marginal z of 5.2 sits just under NONGRAV_SRP2_A1_Z, so without this the A2-only model
-        # wins on the physical prior alone and we ship the worse fit. Where the A2 IS within the
-        # ceiling the rule is untouched, and where no richer model is decisively better (2008 NA:
-        # srp2 stalls at +0%) Yarkovsky still wins with its ceiling breach merely REPORTED.
-        _a2 = abs(float((models["yarkovsky"].get("params") or {}).get("A2", 0.0)))
-        _H = None
-        try:
-            _H = (out or {}).get("grav").absolute_magnitude()[0]
-        except Exception:
-            pass
-        _a2_over_ceiling = bool(_a2) and not ng_mod.a2_is_plausible(_a2, H=_H)
-        pick = "yarkovsky"
-        if (just.get("srp2") and _beats(models["srp2"]["chi2"], models["yarkovsky"]["chi2"])
-                and (a1z >= NONGRAV_SRP2_A1_Z or _a2_over_ceiling)):
-            pick = "srp2"
-        return _srp3_upgrade(pick) or pick
-    # Yarkovsky not justified -> fall back to the radial-SRP models (rare in this gate). Take the
-    # two-parameter A1+A2 only if it decisively beats A1-only, else A1 if it stands on its own.
-    # srp3 stays an UPGRADE of a justified pick only -- a 3-axis model justified while no
-    # sub-model stands is not a shape we deliver unseen (no case yet; revisit if one appears).
-    if just["srp2"] and _beats(models["srp2"]["chi2"], models["srp"]["chi2"]):
-        return _srp3_upgrade("srp2") or "srp2"
-    if just["srp"]:
-        return _srp3_upgrade("srp") or "srp"
-    return None
+# LM xtol/ftol of a warm-started trial: tighter than NONGRAV_DISCOVER_TOL, at which the damped LM
+# slides a weak A1 back to 0 from a start on the valley floor; looser than the 1e-10 of a delivery.
+NONGRAV_INTERACTIVE_TOL = 1e-8
 
 
 def _lift_nongrav_state(sub, model):
@@ -2898,110 +2136,12 @@ def _lift_nongrav_state(sub, model):
     same-model `_state` the same way). Physical units in the middle so models with different
     scales (yarkovsky 1e-14, srp 1e-11) compose."""
     import pyroorb.nongrav as ng
-    spec = ng.model(model)
     free = ng.free_indices(model)
     p = np.zeros(6 + len(free))
     p[:6] = np.asarray(sub._state, float)[:6]
     for j, ax in enumerate(free):
-        p[6 + j] = float((sub.nongrav_params or {}).get(ng.A_AXES[ax], 0.0)) / spec["scale"]
+        p[6 + j] = float((sub.nongrav_params or {}).get(ng.A_AXES[ax], 0.0)) / ng.scales(model)[j]
     return p
-
-
-def _ng_eval_as(ctx, ev, mask, src, sub_key):
-    """Weighted chi2 of `src`'s solution EVALUATED -- one residual sweep, no fitting --
-    under the NESTED model `sub_key`: the 6-state as it stands, `sub_key`'s axes at src's
-    fitted values, the extra axes zeroed. The sub-model side of the baseline floor:
-    what the smaller model could achieve at the richer trial's own orbit. Uses ev.sig_ra/
-    sig_dec so the number is in exactly the currency the trial chi2s (rms_norm^2 * N) are."""
-    import pyroorb.nongrav as ng
-    idx = np.flatnonzero(np.asarray(mask, bool))
-    spec = ng.model(sub_key)
-    A = [float((src.nongrav_params or {}).get(ax, 0.0)) if ax in spec["params"] else 0.0
-         for ax in ("A1", "A2", "A3")]
-    tt = ev.times_tdb[idx]
-    Rs = [ev.Robs[i] for i in idx]
-    resid, _jac, _ = _make_ng_residual(ctx["backend"], ctx["epoch_tdb"], tt, Rs,
-                                       ev.ra[idx], ev.dec[idx], ev.cosd[idx],
-                                       ev.sig_ra[idx], ev.sig_dec[idx],
-                                       spec["gr"], np.empty(0),
-                                       a_of_p=lambda p: A, free_cols=[],
-                                       col_scale=np.empty(0), m=len(idx))
-    r = resid(np.asarray(src._state, float)[:6])
-    return float(np.sum(r ** 2))
-
-
-def _floor_sub_models(models, eval_as):
-    """Floor each fitted sub-model's chi2 by every richer trial's solution restricted to it, so
-    extra axes cannot take credit in the nested comparisons. `eval_as(fit, sub_key)` is that
-    restricted chi2; `models` is updated in place; returns whether any chi2 moved.
-
-    A restricted evaluation is compared only with the sub-model's OWN solution evaluated the same
-    way, and only the difference is applied. The trial chi2 comes from the delivered residual
-    rebuild, `eval_as` from the variational sweep: two integrations of one orbit, and on a
-    sensitive one they disagree. 2008 NA's srp2 settled exactly on the yarkovsky solution (A1 = 0,
-    same A2) at chi2 227.83, and that same point evaluated at 227.75 here: compared directly, the
-    gap floored yarkovsky below the model that contains it."""
-    import pyroorb.nongrav as ng
-    trial = {k: d["chi2"] for k, d in models.items()}
-    own = {}
-    moved = False
-    for kM, dM in models.items():
-        if dM["fit"] is None:
-            continue
-        pM = set(ng.model(kM)["params"])
-        for kS, dS in models.items():
-            if dS["fit"] is None or kS == kM:
-                continue
-            if not (set(ng.model(kS)["params"]) < pM
-                    and ng.model(kS)["gr"] is ng.model(kM)["gr"]):
-                continue
-            try:
-                if kS not in own:
-                    own[kS] = eval_as(dS["fit"], kS)
-                c = trial[kS] + (eval_as(dM["fit"], kS) - own[kS])
-            except Exception:
-                continue
-            if c < dS["chi2"]:
-                dS["chi2"] = c
-                dS["chi2_floored_by"] = kM
-                moved = True
-    return moved
-
-
-# The delivered verification's revert is a keep-the-better net, not a second verdict: it only
-# refuses a CATASTROPHIC rebuild (the wrong-basin rms_n-6.0 class), not the ~1% of noise between
-# two orbits that are the same orbit. See _verification_outcome.
-VERIFICATION_REVERT_MAX_FACTOR = 1.05
-
-
-def _verification_outcome(why, rms_n_gravity, rms_n_model):
-    """What a finished delivered-verification means, as a pure decision: `why` is None for a
-    clean pass, else the failing chapter's sentence; the two numbers are the normalized rms of
-    the REBUILT pinned-A=0 gravity orbit and of the delivered model orbit. Returns
-    (outcome, note) with outcome one of:
-
-      "pass"        -- every chapter held; the model stands, nothing to say.
-      "revert"      -- a chapter failed AND the demonstrated gravity orbit is no worse than
-                       VERIFICATION_REVERT_MAX_FACTOR x the model's; deliver gravity.
-      "unverified"  -- a chapter failed but the gravity orbit is materially WORSE, i.e. the
-                       pinned refit landed in the wrong basin. Reverting would hand back a
-                       catastrophic orbit, so the model still ships -- and must ship SAYING
-                       it is unverified. The first version had no name for this state: it
-                       wrote the failing verdict, fell out of the gate with `applied` still
-                       True, and left the record reading "necessity: dBIC 3.2 < 15" beside
-                       "applied: true" with nothing anywhere naming the refusal.
-
-    A non-finite rms on either side is "unverified" (a rebuild that produced no number is not
-    a demonstration), which is what the bare `<=` comparison did with a NaN and is kept
-    deliberately: the model is delivered under caution, never replaced by nothing."""
-    if why is None:
-        return "pass", None
-    g, m = float(rms_n_gravity), float(rms_n_model)
-    if np.isfinite(g) and np.isfinite(m) and g <= m * VERIFICATION_REVERT_MAX_FACTOR:
-        return "revert", f"delivered verification failed -- {why}; reverted to gravity"
-    return "unverified", (f"the verification failed ({why}) but the gravity orbit it would "
-                          f"deliver instead is worse ({g:.2f} vs {m:.2f} sigma) -- the model "
-                          f"was kept and is UNVERIFIED; treat the coefficients as provisional")
 
 
 def _ng_warn_append(existing, note):
@@ -3030,1138 +2170,9 @@ def _ng_warn_on(f, note):
         f.nongrav_warning = _ng_warn_append(getattr(f, "nongrav_warning", None), note)
     except Exception:
         pass
-
-
-def _delivered_verification(f, radar_rows, verbose=False):
-    """The UNIFIED post-delivery verification: there are several separate ways to see that an
-    orbit does not need its nongrav, so one gate consults them all. It runs at the only place
-    the state is actually converged (after _final_reclaim), asking the three independent
-    questions every known phantom class failed in SOME instrument while a patchwork of
-    separate checks consulted another:
-
-    1. NECESSITY -- does the model beat the gravity it demonstrated? A pinned-A=0 refit
-       SEEDED FROM THE DELIVERED 6-STATE (the model's own basin -- the baseline floor's lesson: fixed-state
-       evaluation reads co-adaptation, and a cold gravity LM may sit in a worse basin) must
-       lose by NONGRAV_BIC_MARGIN, and by the raw-visibility floor
-       (NONGRAV_MIN_RMS_GAIN) in plain arcsec.
-    2. SIGNIFICANCE -- is the delivered coefficient determined? This is the SAME likelihood
-       ratio restated: z_joint = sqrt(chi2_pinned - chi2_model) is the honest (profile-form)
-       joint significance of the delivered axes, and the necessity margin IS the z bar
-       (dBIC >= 15 with dp=1, N~100 is z_joint >= ~4.4). The LINEAR sigma is recorded next
-       to it and flagged when it disagrees -- on a curved A-vs-orbit valley it lies in
-       either direction (2012 VP6 read z=0.17 linear on a dBIC-31 claim; both were telling
-       the truth about different questions) -- but never decides.
-    3. ROBUSTNESS -- does the sign survive resampling? The delete-1-tracklet jackknife
-       (otherwise computed lazily, never consulted at delivery) must not have
-       every assessed axis spanning zero. Correlated per-tracklet systematics are invisible
-       to ANY likelihood quantity -- this is the one leg the first two cannot cover. Paid
-       only in the marginal band (necessity dBIC < NONGRAV_JK_SKIP_FACTOR x margin):
-       16 capped refits cannot plausibly overturn an overwhelming margin, and the
-       concentration-carried route to a fake overwhelming margin is already closed by _ng_mask_recheck.
-       An UNASSESSABLE jackknife (too few tracklets) is recorded, never a veto.
-
-    Radar adjudicates, as everywhere in this family: rows pending or applied -> the whole
-    verification records "radar adjudicates" and stands down (the joint solve re-derives A
-    against radar; every optical-only comparison here is the wrong currency for that orbit).
-    A perturber-gated delivery runs the pinned refit under the perturbed backend. On any
-    failed chapter the demonstrated gravity orbit is delivered instead, built under a
-    DE-CONTAMINATED context (ev.nongrav cleared + the re-anchor meta strip -- the delivered
-    ctx/ev carry the active model and would dress the gravity orbit back up as it).
-    PYROORB_NG_MASK_RECHECK=0 disables the family. The record lands on the discovery record
-    as `verification`, one chapter per question, for the phase-2 scorer and the human.
-
-    TWO ways out end with the model DELIVERED UNVERIFIED, and both say so out loud -- on
-    the record AND in `nongrav_warning`, the one advisory channel the CLI and the web
-    panel actually render (the discovery record is a diagnostic nothing displays):
-      * an EXCEPTION anywhere in the gate (`verification.error`; fail loud, never open --
-        a silent swallow would let any future bug disable the whole nongrav-verification family with
-        no trace), and
-      * a REFUSED REVERT: the chapters failed, but the rebuilt gravity orbit is more than
-        1.05x worse in normalized rms, i.e. the pinned refit landed in the wrong basin
-        that net exists to catch. Delivering a catastrophic gravity orbit helps nobody,
-        so the model stands -- but `verification.revert_refused` records both rms values
-        and the verdict becomes "unverified", never a bare failure sitting next to
-        `applied: true`."""
-    if not getattr(f, "nongrav_model", None):
-        return f
-    ctx = getattr(f, "_ctx", None)
-    if ctx is None or os.environ.get("PYROORB_NG_MASK_RECHECK", "1") == "0":
-        return f
-    disc_all = getattr(f, "nongrav_discovery", None) or {}
-    disc = disc_all.get("asteroid") if "asteroid" in disc_all else disc_all.get("comet")
-    radar_pending = bool(radar_rows) and os.environ.get("PYROORB_RADAR", "1") != "0"
-    if radar_pending or (getattr(f, "radar", None) or {}).get("applied"):
-        if disc is not None:
-            disc["verification"] = {"skipped": "radar adjudicates"}
-        return f
-    ev = ctx.get("ev")                       # hoisted so the fail-loud handler below can
-    saved_ng = getattr(ev, "nongrav", None)  # always restore the model on ev (see except)
-    try:
-        import math
-        import pyroorb.nongrav as ng
-        from scipy.optimize import least_squares
-        mask = np.asarray(f._mask, bool)
-        idx = np.flatnonzero(mask)
-        backend = (_AsteroidForce(ctx["backend"], ctx["asteroids"]) if ctx.get("asteroids")
-                   else ctx["backend"])
-        spec = ng.model(f.nongrav_model)
-        resid, jac, _ = _make_ng_residual(backend, ctx["epoch_tdb"], ev.times_tdb[idx],
-                                          [ev.Robs[i] for i in idx],
-                                          ev.ra[idx], ev.dec[idx], ev.cosd[idx],
-                                          ev.fit_sig_ra[idx], ev.fit_sig_dec[idx],
-                                          spec["gr"], np.empty(0),
-                                          a_of_p=lambda p: [0.0, 0.0, 0.0],
-                                          free_cols=[], col_scale=np.empty(0), m=len(idx))
-        result = least_squares(resid, np.asarray(f._state, float)[:6], jac=jac,
-                            method="lm", xtol=1e-10, ftol=1e-10, max_nfev=200)
-        chi2_grav = float(np.sum(result.fun ** 2))
-        chi2_model = float(np.sum(np.asarray(f._res.fun) ** 2))
-        dp = len(spec["params"])
-        N = 2 * int(mask.sum())
-        dbic = _dbic(chi2_grav, chi2_model, dp, N)
-        # the pinned orbit's RAW rms, via a clean evaluation (layout-safe: never unpack fun)
-        ev.nongrav = None
-        try:
-            rms_grav = float(ev.rms_arcsec(np.asarray(result.x, float), mask))
-        finally:
-            ev.nongrav = saved_ng
-        rms_model = float(f.rms_residual())
-        gain = (rms_grav - rms_model) / rms_grav if rms_grav > 0 else 0.0
-        ver = {"margin": NONGRAV_BIC_MARGIN,
-               "necessity": {"chi2_grav_refit": round(chi2_grav, 3),
-                             "chi2_model": round(chi2_model, 3), "dp": dp,
-                             "dbic": round(dbic, 3), "rms_grav": round(rms_grav, 4),
-                             "rms_model": round(rms_model, 4), "rms_gain": round(gain, 4)}}
-        why = None
-        if dbic < NONGRAV_BIC_MARGIN:
-            why = (f"necessity: dBIC {dbic:.1f} < {NONGRAV_BIC_MARGIN:.0f} against the "
-                   "gravity orbit the model itself demonstrated")
-        elif gain < NONGRAV_MIN_RMS_GAIN:
-            # comet models: the floor yields to an overwhelming margin, as in _ng_mask_recheck
-            if (str(f.nongrav_model).startswith("comet")
-                    and dbic >= NONGRAV_JK_SKIP_FACTOR * NONGRAV_BIC_MARGIN):
-                ver["necessity"]["rms_floor_yielded"] = True
-            else:
-                why = (f"visibility: raw rms gain {100 * gain:.1f}% < "
-                       f"{100 * NONGRAV_MIN_RMS_GAIN:.0f}% over the demonstrated gravity")
-        z_joint = math.sqrt(max(chi2_grav - chi2_model, 0.0))
-        z_lin = {ax: (abs(v) / f.nongrav_sigmas[ax] if f.nongrav_sigmas.get(ax) else 0.0)
-                 for ax, v in (f.nongrav_params or {}).items()}
-        ver["significance"] = {"z_joint": round(z_joint, 2),
-                               "z_linear": {a: round(z, 2) for a, z in z_lin.items()}}
-        if z_lin and max(z_lin.values()) < 1.0 and dbic >= NONGRAV_BIC_MARGIN:
-            ver["significance"]["linear_sigma_disagrees"] = True  # curved valley; recorded
-        if why is None:
-            if dbic >= NONGRAV_JK_SKIP_FACTOR * NONGRAV_BIC_MARGIN:
-                ver["robustness"] = {"skipped": f"overwhelming (dBIC {dbic:.0f})"}
-            else:
-                jd = f.nongrav_jackknife_detail()
-                assessed = {a: d for a, d in jd.items() if d.get("assessed")}
-                ver["robustness"] = {a: {"z": round(float(d.get("z") or 0.0), 2),
-                                         "spans_zero": bool(d.get("spans_zero"))}
-                                     for a, d in assessed.items()}
-                if not assessed:
-                    ver["robustness"] = {"not_assessed": True}
-                elif all(d.get("spans_zero") for d in assessed.values()):
-                    why = ("robustness: every assessed coefficient's delete-1-tracklet "
-                           "cloud spans zero -- the sign does not survive resampling")
-        if disc is not None:
-            ver["verdict"] = "pass" if why is None else why
-            disc["verification"] = ver
-        if why is None:
-            return f
-        # revert: deliver the demonstrated gravity orbit, decontaminated (see docstring)
-        ctx_g = {k: v for k, v in ctx.items() if not k.startswith("nongrav")}
-        meta_g = {**(ctx.get("meta") or {})}
-        for key in ("nongrav_model", "nongrav_params", "nongrav_sigmas", "nongrav_warning",
-                    "nongrav_asteroids"):
-            meta_g.pop(key, None)                  # the re-anchor path's strip recipe
-        ctx_g["meta"] = meta_g
-        ev.nongrav = None
-        try:
-            orb = _build_orbit(ctx_g, np.asarray(result.x, float), mask, result, f.history)
-        except Exception:
-            ev.nongrav = saved_ng
-            raise
-        outcome, reason = _verification_outcome(why, orb.rms_normalized(),
-                                                f.rms_normalized())
-        if outcome == "revert":
-            if disc is not None:
-                disc["applied"] = False
-                disc["model"] = None
-                disc["reason"] = reason
-            orb.nongrav_discovery = disc_all
-            if verbose:
-                print("  discover: " + reason)
-            return orb
-        # THE REVERT WAS REFUSED. The chapters failed, but the gravity orbit this gate
-        # would deliver instead is materially WORSE than the model -- the wrong-basin
-        # class the 1.05 net exists to catch -- so the model still ships. That is the
-        # right call (delivering a catastrophic gravity orbit helps nobody), but it must
-        # not ship looking verified: the first version wrote the failing verdict above
-        # and then fell out of the gate leaving `applied` True, so the record said
-        # "necessity: dBIC 3.2 < 15" and "applied: true" side by side with nothing
-        # naming the refusal. Say both things, in the record and to the user -- this is
-        # the same "delivered unverified" state the except-branch below is loud about,
-        # reached through a different door.
-        ev.nongrav = saved_ng                      # keeping the model; re-arm its ev
-        if disc is not None:
-            ver["revert_refused"] = {"rms_n_gravity": round(float(orb.rms_normalized()), 4),
-                                     "rms_n_model": round(float(f.rms_normalized()), 4)}
-            ver["verdict"] = "unverified: " + reason
-        _ng_warn_on(f, reason)
-        if verbose:
-            print("  discover: " + reason)
-    except Exception as ex:
-        # FAIL LOUD, never open. A bare swallow here would deliver the model UNVERIFIED
-        # with no trace -- the exact failure mode this gate exists to prevent, one door
-        # down: any future bug in the gate silently disables the whole nongrav-verification family.
-        # The model is still delivered (an erroring instrument is not evidence against
-        # the detection), but the record says the verification did not run, so the
-        # phase-2 scorer and a human reviewer can see the hole instead of a clean pass.
-        if ev is not None:
-            ev.nongrav = saved_ng                  # whatever probe cleared it, re-arm it
-        msg = f"{type(ex).__name__}: {ex}"
-        if disc is not None:
-            rec = disc.get("verification")
-            if not isinstance(rec, dict):
-                rec = disc["verification"] = {}
-            rec["error"] = msg                     # keeps any chapters already recorded
-            rec.setdefault("verdict",
-                           "error: verification did not complete; model delivered unverified")
-        # ...and SAY so on the orbit. `nongrav_discovery` is a diagnostic record no
-        # surface renders; the advisory warning is the one channel the CLI and the web
-        # panel both show, so an unverified delivery reaches the human who has to judge
-        # the coefficients instead of only the phase-2 scorer.
-        _ng_warn_on(f, f"the delivered-model verification did not complete ({msg}) -- the "
-                       f"model was kept and is UNVERIFIED; treat the coefficients as "
-                       f"provisional")
-        if verbose:
-            print(f"  discover: delivered verification ERRORED ({msg}); "
-                  "model delivered unverified")
-    return f
-
-
-def _ng_delivery_sane(final, fit, sel2, info, verbose=False):
-    """The last word before a discovered model is delivered: it must be an ORBIT. A model
-    orbit past CATASTROPHIC_RMS_N on its own included observations, replacing a gravity
-    orbit that was not, is refused with a reason -- however large its dBIC. The selection
-    compares the model against the gravity BASELINE on the re-included full arc, and when
-    that baseline is itself garbage (21P: the published seed cannot hold a 124-year arc
-    gravity-only, 2622" on 7432 obs) every step "gains +97%" against it and comet2 is
-    delivered at 491" with A1 = 7e-8 -- a hundred times any comet's -- while a clean
-    1246-obs apparition orbit sat one stage upstream. The re-include-everything premise
-    (the gravity exclusions were the missing force) is what fails there, and this is the
-    place it can be caught without touching the selection rule. A model orbit that is
-    catastrophic when the incoming fit ALSO was is left to the existing rules (the
-    verification chapters, the reclaim), since refusing it would deliver nothing better."""
-    try:
-        rn_final = float(final.rms_normalized())
-        rn_in = float(fit.rms_normalized())
-    except Exception:
-        return True
-    if rn_final > CATASTROPHIC_RMS_N and rn_in <= CATASTROPHIC_RMS_N:
-        info["reason"] = (f"delivered model orbit is catastrophic ({rn_final:.1f} sigma on "
-                          f"{final.n_observations()} obs) where the gravity orbit was not "
-                          f"({rn_in:.1f} sigma on {fit.n_observations()}); the model cannot span "
-                          "the re-included arc -- reverted to gravity")
-        if verbose:
-            print("  discover: " + info["reason"])
-        return False
-    return True
-
-
-def _keep_better_gravity(ctx, fit, sel, info, verbose=False):
-    """The baseline floor's keep-the-better corollary: a DECLINED discovery whose trials demonstrated
-    a better-converged gravity orbit (the baseline floor's `grav_floor_state`) hands that
-    orbit forward instead of discarding it -- the trial found gravity evidence, not force
-    evidence, and the fit should not be poorer for having looked. One seeded polish LM
-    (starting AT the demonstrated minimum), guarded keep-the-better; on any failure the
-    original fit stands. 2012 VP6: the pipeline's own gravity sat at 0.323\" while a trial's
-    6-state held 0.249\"."""
-    st = (sel or {}).get("grav_floor_state")
-    if st is None:
-        return fit
-    try:
-        ev = ctx["ev"]
-        mask = np.asarray(fit._mask, bool)
-        st2, result = ev.fit(np.asarray(st, float)[:6].copy(), mask, thin=False, polish=True)
-        orb = _build_orbit(ctx, st2, mask, result, fit.history)
-        if orb.rms_normalized() < fit.rms_normalized():
-            info["kept_better_gravity"] = {"rms_n": round(float(orb.rms_normalized()), 4),
-                                           "was": round(float(fit.rms_normalized()), 4)}
-            if verbose:
-                print(f"  discover: declined, but kept the better gravity orbit a trial "
-                      f"demonstrated (rms_n {fit.rms_normalized():.3f} -> "
-                      f"{orb.rms_normalized():.3f})")
-            return orb
-    except Exception as ex:
-        # Best-effort by design (the original fit legitimately stands), but a bare swallow
-        # would also hide a real bug in the seeded polish forever -- record it on the
-        # discovery info, where kept_better_gravity would have gone. No reader indexes
-        # into this dict, so an error shape is safe.
-        info["kept_better_gravity"] = {"error": f"{type(ex).__name__}: {ex}"}
-        if verbose:
-            print(f"  discover: keep-better-gravity errored ({type(ex).__name__}: {ex}); "
-                  "original fit stands")
-    return fit
-
-
-def _ng_evaluate(ctx, seed_state, history, mask, max_nfev, verbose, warm_fits=None,
-                 trials=_NG_TRIALS, phys_fn=None, choice_fn=None, continue_fn=None,
-                 profile_srp=False, cold=True):
-    """Fit gravity + each nongrav `trials` entry on a FIXED `mask`, score them, and return the
-    justified choice. Pure comparison -- no rejection, no mask edits.
-
-    `trials` is a sequence of (model_key, axes) pairs; `phys_fn(fit, axes)->bool` is the physical-
-    plausibility test for the fitted coefficients (default: the asteroid Yarkovsky/SRP bounds);
-    `choice_fn(models, out)->key|None` is the selection rule (default: _ng_choice). The comet path
-    passes the comet model sequence, _comet_phys_ok and _ng_comet_choice; the asteroid path uses the
-    defaults and is byte-identical to before this generalization.
-
-    Scoring is on the WEIGHTED chi2 (sum of normalized residuals^2 over the included obs), the
-    same data for gravity and every trial. Returns a dict: rms0 (gravity raw-arcsec rms, kept
-    for display), chi2_0 (gravity chi2), per-model {rms, gain (raw, display), chi2, chi2_gain,
-    F, pval, ftest_ok, z, phys_ok, params, sigmas, fit}, and `choice`. This function only
-    MEASURES; which model (if any) is justified, and on what clauses, is _ng_choice's rule and
-    is documented there -- deliberately not restated here, because the copy that used to live
-    in this docstring drifted out of step with it.
-
-    `warm_fits` ({model_key: fit}) is _ng_settle's previous-round solutions, each trial's
-    second, warm LM start (see the NESTED WARM START block). `cold=False` SKIPS the from-A=0
-    LM for any step that has a warm seed, and with a previous-round seed present skips the
-    nested sub-model seed too (the model's own last solution is the better start of the
-    two): the settle re-test after a SUBSAMPLED first round (_ng_first_round) already ran the
-    cold trial on the subsample, and re-running it on the full arc is the one cost that
-    round exists to avoid. A step with no seed still starts cold. Default True is the
-    pre-2026-09-05 behaviour, bit for bit."""
-    if continue_fn is None and trials is _NG_TRIALS:
-        continue_fn = _srp3_continue          # the strain-gated srp3 step (asteroid model sequence)
-    import pyroorb.nongrav as ng
-    from scipy.stats import f as _f_dist
-    phys_fn = phys_fn or _asteroid_phys_ok
-    ev = ctx["ev"]
-    st0, res0 = ev.fit(np.asarray(seed_state, float), mask, thin=False)
-    grav = _build_orbit(ctx, st0, mask, res0, history)
-    rms0 = grav.rms_residual()
-    N = grav.n_resids()                                # scalar residuals = 2 * included obs
-    chi2_0 = grav.rms_normalized() ** 2 * N            # weighted chi2 of the gravity fit
-    out = {"rms0": rms0, "chi2_0": chi2_0, "N": N, "models": {}, "grav": grav, "choice": None}
-
-    def _gain(rms):  return (rms0 - rms) / rms0 if rms0 > 0 else 0.0
-    # SELECTION significance uses the LINEAR covariance z, while the DISPLAYED +/- is the profile-
-    # likelihood interval -- two DIFFERENT questions, deliberately: the linear z (with the F-test /
-    # chi2-gain, the primary gate) asks "does adding this parameter improve the fit?", the profile
-    # asks "is this parameter's VALUE constrained?". For a degenerate term BOTH can hold at once --
-    # the fit improves yet the value is unpinned -- so a coefficient can be SELECTED as a detection
-    # and still DISPLAYED as ">±/unconstrained". That is not a contradiction, it is the honest state
-    # of a degenerate model (the fit is better with the term, but the LOV direction is flat), and the
-    # UI shows the ">" precisely to convey it. The weak link is that the z leans on the same fake-tight
-    # linear sigma the profile was introduced to distrust; the F-test/gain is the load-bearing gate.
-    def _z(f, nm):
-        s = f.nongrav_sigmas.get(nm, 0.0)
-        return abs(f.nongrav_params.get(nm, 0.0)) / s if s > 0 else 0.0
-
-    rescue_cache = {}                                  # per-axis profile seeds shared by the trials
-
-    def _failed(axes):
-        return {"rms": float("inf"), "gain": 0.0, "chi2": float("inf"),
-                "chi2_gain": 0.0, "F": 0.0, "pval": 1.0, "ftest_ok": False,
-                "z": {nm: 0.0 for nm in axes}, "phys_ok": False,
-                "params": {}, "sigmas": {}, "fit": None, "diag": {}}
-
-    for key, axes in trials:
-        # The warm seeds this step can start from (see NESTED WARM START below): its best
-        # already-fitted sub-model, and the caller's `warm_fits` entry. Gathered first so a
-        # cold=False caller can tell whether the cold LM is skippable for this step.
-        own = set(ng.model(key)["params"])
-        best_sub = None
-        for k2, d2 in out["models"].items():
-            if (d2.get("fit") is not None and set(ng.model(k2)["params"]) < own
-                    and ng.model(k2)["gr"] is ng.model(key)["gr"]
-                    and (best_sub is None or d2["chi2"] < best_sub[1]["chi2"])):
-                best_sub = (k2, d2)
-        seeds = []
-        if best_sub is not None:
-            seeds.append((best_sub[0], best_sub[1]["fit"]))
-        if warm_fits and warm_fits.get(key) is not None:
-            # BOTH seeds are kept even when `cold` is False. A previous-round seed used to
-            # REPLACE the nested sub-model one here ("the model's own last solution
-            # suffices"), which quietly dropped the guard the NESTED WARM START block below
-            # exists to provide: a step's minimum chi2 can never exceed its sub-model's, and
-            # the sub-model seed is what ENFORCES that on this mask. The previous-round seed
-            # cannot stand in for it -- it was fitted on a DIFFERENT mask (on a subsampled
-            # accept, ~600 obs of several thousand), so it says nothing about the nesting
-            # relation here, and a step left to it alone can land above its own sub-model by
-            # the optimizer artefact the block documents (2008 NA round 2: cold srp2 at
-            # chi2 836 against yarkovsky's 476). Cost is one extra warm LM per seeded step.
-            seeds.append(("previous round", warm_fits[key]))
-        f, diag = None, {}
-        if cold or not seeds:
-            try:
-                _seeded_srp = profile_srp and key == "srp"
-                f = refine_nongrav(grav, key, mask=mask, max_nfev=max_nfev,
-                                   revert_if_worse=False,
-                                   # The seeded srp rescue needs the TIGHT tol: at the loose comparison
-                                   # tol the profile-seed slides back to the gravity corner (A1->0) on a
-                                   # deep-degeneracy arc, so it would read +0% and never be selected
-                                   # (2026 NA1). Only this one rare armed trial pays it; every other
-                                   # trial stays loose.
-                                   tol=(NONGRAV_INTERACTIVE_TOL if _seeded_srp else NONGRAV_DISCOVER_TOL),
-                                   profile_seed=_seeded_srp, rescue_cache=rescue_cache,
-                                   profile_sigmas=False)   # comparison trials keep the fast linear-sigma z gating
-            except Exception as ex:                   # a trial that won't converge can't justify itself
-                if verbose:
-                    print(f"  discover[{key}]: fit failed ({type(ex).__name__}: {ex})")
-                out["models"][key] = _failed(axes)
-                continue
-            diag = dict(getattr(f, "nongrav_diag", None) or {})
-            # model-unit chi2 (the diag's chi2_cold / chi2 are the LM's CLAMPED cost, not comparable)
-            diag["chi2_trial"] = f.rms_normalized() ** 2 * N
-        # NESTED WARM START. The trials are nested (srp2 = srp + yarkovsky, comet3 = comet2 + A3),
-        # so a model's minimum chi2 can never exceed its sub-model's -- yet a COLD trial of the
-        # larger model regularly does (2008 NA, round 2: srp2 836 against yarkovsky 476 and srp
-        # 577), because the damped LM started at A=0 descends a curved 2-D valley partially and
-        # runs out of evals or stalls somewhere its sub-model never had to visit. That is not the
-        # data preferring the smaller model, it is an optimizer artefact, and the selection then
-        # compares a converged model with an unconverged one. So the larger model ALSO starts from
-        # its best already-fitted sub-model's solution (the extra axis at 0) -- one warm LM, at the
-        # tol a valley-floor seed needs to hold -- and keeps whichever is lower. By construction
-        # chi2(model) <= chi2(best sub-model), which is what nesting means. `warm_from` records it.
-        # A second warm start, on a settle re-test: this SAME model's solution from the previous
-        # round, whose mask differs by the handful of observations the rejection round moved. The
-        # cold path starts every round in the gravity corner again, and only the seed on the valley
-        # floor from the last round is guaranteed not to. `warm_fits` is {model: fit} from _ng_settle.
-        for label, src in seeds:
-            try:
-                f_w = refine_nongrav(grav, key, mask=mask, max_nfev=max_nfev, revert_if_worse=False,
-                                     tol=NONGRAV_INTERACTIVE_TOL, profile_seed=False,
-                                     profile_sigmas=False, seed_state=_lift_nongrav_state(src, key))
-                diag.setdefault("chi2_warm", {})[label] = f_w.rms_normalized() ** 2 * N
-                if f is None or f_w.rms_normalized() < f.rms_normalized():
-                    diag = {**diag, "warm_from": label}
-                    f = f_w
-            except Exception as ex:                    # the trial as it stands
-                if verbose:
-                    print(f"  discover[{key}]: warm start from {label} failed "
-                          f"({type(ex).__name__}: {ex})")
-        if f is None:                                  # warm-only step whose every seed failed
-            out["models"][key] = _failed(axes)
-            continue
-        diag.setdefault("chi2_trial", f.rms_normalized() ** 2 * N)
-        phys_ok = phys_fn(f, axes)
-        chi2 = f.rms_normalized() ** 2 * N
-        chi2_gain = (chi2_0 - chi2) / chi2_0 if chi2_0 > 0 else 0.0
-        dp = len(axes); k = 6 + dp; dof = N - k       # nested F-test: gravity (6) vs gravity+dp A's
-        F = ((chi2_0 - chi2) / dp) / (chi2 / dof) if (chi2 > 0 and dof > 0) else 0.0
-        pval = float(_f_dist.sf(F, dp, dof)) if F > 0 else 1.0
-        out["models"][key] = {"rms": f.rms_residual(), "gain": _gain(f.rms_residual()),
-                              "chi2": chi2, "chi2_gain": chi2_gain, "F": F, "pval": pval,
-                              "ftest_ok": pval < NONGRAV_FTEST_ALPHA,
-                              "z": {nm: _z(f, nm) for nm in axes}, "phys_ok": phys_ok,
-                              "params": dict(f.nongrav_params), "sigmas": dict(f.nongrav_sigmas),
-                              "fit": f, "diag": diag}
-        # Lazy model sequence: a nested model family (the comet path) stops fitting further steps once one
-        # is not justified over the previous -- the selection would stop there anyway, so the extra
-        # fits would be wasted (the common decline on dynamically-cometary asteroids). The asteroid
-        # trials run eagerly (NOT a strict model sequence) except the final srp3 step, which
-        # _srp3_continue gates on the best sub-model still being sigma-strained (2009 HC).
-        if continue_fn is not None and not continue_fn(out, key):
-            break
-
-    m = out["models"]
-    # BASELINE FLOOR, generalized (the old exact-zero clause was 2015 VO142's
-    # special case of it). Evaluation is free, so gravity's chi2 is floored by every trial's
-    # 6-state EVALUATED at A=0 -- the lowest gravity chi2 anyone demonstrated -- with rms0
-    # re-derived in the same breath (the raw currency the visibility floor reads) and
-    # the floor STATE kept so a declined discovery can hand a better gravity orbit forward
-    # (_keep_better_gravity). The same floor runs one step down: each fitted sub-model's
-    # chi2 is floored by every richer trial's solution restricted to it (shared axes at the
-    # richer values, extras zeroed), so extra axes cannot take credit in the nested
-    # comparisons (_beats, the srp2/srp3 upgrade clauses; _floor_sub_models). Scope, measured on 2012 VP6:
-    # these TRIAL-level floors fire only when the axes are already cosmetic AT the trial --
-    # a basin escape usually hides inside a CO-ADAPTED (6-state, A) pair (the A-vs-orbit
-    # degeneracy: VP6's trial states evaluate to chi2 8e3-3e7 at A=0 yet 35-49 with A), and
-    # only the tight-tol delivery refit walks the pair far enough to expose it. THAT case is
-    # caught by _delivered_model_recheck at delivery, where the state is actually converged.
-    # All gains / F / p re-derived once at the end when any floor moved.
-    grav_evals = []
-    for d in m.values():
-        if d["fit"] is None:
-            continue
-        try:
-            st6 = np.asarray(d["fit"]._state, float)[:6]
-            if d["params"] and all(v == 0.0 for v in d["params"].values()):
-                grav_evals.append((d["chi2"], st6))     # literally a gravity solution
-            else:
-                grav_evals.append((float(ev.rms_norm(st6, mask) ** 2 * N), st6))
-        except Exception:
-            pass
-    floored = False
-    if grav_evals:
-        best_chi2, best_st = min(grav_evals, key=lambda t: t[0])
-        if best_chi2 < chi2_0:
-            out["chi2_0_baseline"], chi2_0 = chi2_0, float(best_chi2)
-            out["chi2_0"] = chi2_0
-            out["grav_floor_state"] = np.asarray(best_st, float).copy()
-            try:
-                out["rms0"] = rms0 = float(ev.rms_arcsec(best_st, mask))
-            except Exception:
-                pass
-            floored = True
-    floored = _floor_sub_models(m, lambda src, sub_key: _ng_eval_as(ctx, ev, mask, src, sub_key)) or floored
-    if floored:
-        for key, d in m.items():
-            if d["fit"] is None:
-                continue
-            dp = len(ng.model(key)["params"]); dof = N - 6 - dp
-            d["gain"] = _gain(d["rms"])
-            d["chi2_gain"] = (chi2_0 - d["chi2"]) / chi2_0 if chi2_0 > 0 else 0.0
-            d["F"] = ((chi2_0 - d["chi2"]) / dp) / (d["chi2"] / dof) if (d["chi2"] > 0 and dof > 0) else 0.0
-            d["pval"] = float(_f_dist.sf(d["F"], dp, dof)) if d["F"] > 0 else 1.0
-            d["ftest_ok"] = d["pval"] < NONGRAV_FTEST_ALPHA
-    out["choice"] = (choice_fn or _ng_choice)(m, out)
-    if verbose:
-        print(f"  discover: gravity rms0={rms0:.3f}\" chi2={chi2_0:.1f} (N={N})")
-        for k, _ in trials:
-            d = m.get(k)
-            if d is None:                              # lazy model sequence skipped this (and later) steps
-                continue
-            zt = ", ".join(f"{nm} z={d['z'][nm]:.1f}" for nm in d["z"])
-            dg = d.get("diag") or {}
-            tell = (f"  warm={dg['warm_from']}" if dg.get("warm_from")
-                    else f"  rescued={dg['rescued']}" if dg.get("rescued")
-                    else "  STALLED (A never moved)" if dg.get("stalled") else "")
-            print(f"  discover[{k:9}]: chi2 {d['chi2']:.1f} (gain {d['chi2_gain']*100:+.0f}%, "
-                  f"rms {d['rms']:.3f}\") F={d['F']:.0f} p={d['pval']:.1e} {zt}  "
-                  f"ftest={d['ftest_ok']} phys={d['phys_ok']}{tell}")
-        print(f"  discover: choice={out['choice']}")
-    return out
-
-
-COHERENT_BLOCK_FRAC    = 0.30  # >= this fraction of ONE apparition's obs rejected = a gutted apparition
-COHERENT_BLOCK_MINREJ  = 5     # ... and at least this many rejected obs (ignore tiny apparitions)
-COHERENT_BLOCK_NIGHTS  = 2     # ... spanning >= this many DISTINCT nights (a multi-tracklet block)
-COHERENT_BLOCK_MAX_OPP = 3     # ... on a FEW-apparition arc only (see below)
-
-
-def _coherent_block_nights(fit):
-    """Detect a GUTTED APPARITION: the GRAVITY fit rejected a large, multi-night block of a single
-    apparition. Returns the number of distinct REJECTED nights in the worst such apparition (0 if
-    none qualifies). This is the structural tell that a force model (SRP / Yarkovsky) may be wanted
-    -- a real out-gassing/SRP signal makes a whole apparition inconsistent under gravity, so the
-    reject loop guts it across many tracklets, whereas a lone bad tracklet or a mislink loses ONE
-    night. Crucially it does NOT depend on the un-seeded nongrav trial escaping the (state,A1)
-    degeneracy, so it arms the profile-seeded rescue exactly where discovery's cheap trial goes blind
-    (deep-degeneracy arcs, e.g. 2026 NA1's 2007 apparition: 13/31 rejected over 3 nights). It also
-    supplies the 'multiple tracklets' evidence for the delivery guard: a physically-implausible
-    coefficient is reported when the block spans >=COHERENT_BLOCK_NIGHTS tracklets (candidate dark
-    comet / lost rocket body), but reverted to gravity when it rests on a single tracklet (more likely
-    bad astrometry). Gated on the REJECTION FRACTION of one apparition (>=COHERENT_BLOCK_FRAC), so a
-    big arc's thin scattered rejections do not trip it.
-
-    Restricted to FEW-apparition arcs (<=COHERENT_BLOCK_MAX_OPP): a continuous force cannot leave many
-    apparitions pristine and gut exactly one, so on a long, well-observed arc a lone gutted apparition
-    is an apparition-specific DATA problem (e.g. 163693 Atira: 14 clean apparitions + one 37%-rejected
-    one -- SRP does not explain it), while a well-constrained real force would be caught by the cheap
-    un-seeded trial anyway. The profile-seed rescue is only needed -- and only trustworthy -- where the
-    (state,A1) degeneracy is deep: the 2-3 apparition short arc (2026 NA1). Returns 0 when unavailable."""
-    jds = np.array([o["jd_utc"] for o in fit._obs], float)
-    mask = np.asarray(fit._mask, bool)
-    if jds.shape != mask.shape or len(jds) < 3:
-        return 0
-    order = np.argsort(jds)
-    js, mk = jds[order], mask[order]
-    app = np.zeros(len(js), int)                       # apparition id (find_orb's 238-day opposition gap)
-    for i in range(1, len(js)):
-        app[i] = app[i - 1] + (1 if js[i] - js[i - 1] > 238.0 else 0)
-    if app[-1] + 1 > COHERENT_BLOCK_MAX_OPP:           # long, well-observed arc -> a lone gutted
-        return 0                                       #   apparition is bad data, not a force model
-    best = 0
-    for a in range(app[-1] + 1):
-        sel = app == a
-        n = int(sel.sum())
-        rej = ~mk[sel]
-        n_rej = int(rej.sum())
-        # NIGHTS: the 12-hour window anchored on each night's FIRST observation
-        # (orbit_common.night_index).  round(jd - 0.5) put the boundary at noon
-        # UT -- mid-night for F51/F52, T05/T08/T09, 703/G96 -- so one night of
-        # rejections at those stations could count as two and clear
-        # COHERENT_BLOCK_NIGHTS on its own.  Indexed over the WHOLE apparition,
-        # not the rejected subset, so a window anchors on the night's true start.
-        _ni = night_index(js[sel])
-        rej_nights = len({ni for ni, r in zip(_ni, rej) if r})
-        if (n_rej >= COHERENT_BLOCK_MINREJ and n_rej >= COHERENT_BLOCK_FRAC * n
-                and rej_nights >= COHERENT_BLOCK_NIGHTS):
-            best = max(best, rej_nights)
-    return best
-
-
-NONGRAV_SETTLE_ROUNDS = 3   # reject/re-test rounds allowed for the delivered model and its mask to agree
-# SUBSAMPLED FIRST ROUND (2026-09-05). On a large arc the model-comparison trials -- three cold
-# LMs plus their warm restarts, each an ASSIST sweep over every included observation -- are
-# the whole cost of a seeded fit (10P: 56 of 76 s). The FIRST round only has to find each
-# step's approximate solution and say whether anything is justified; so above
-# NONGRAV_SUBSAMPLE_MIN_OBS included obs it runs on a stratified subsample (every night kept,
-# evenly thinned within the night, then spread over apparitions to ~NONGRAV_SUBSAMPLE_TARGET
-# -- the geometry the orbit needs, at a fraction of the sweeps), and the SETTLE round on the
-# full arc warm-starts from it with the cold trials skipped (_ng_evaluate cold=False). The
-# full-arc re-test stays the arbiter of the model, its mask and its plausibility. RECALL-SAFE
-# by construction: a subsample round that declines is discarded and the full round runs as
-# before, so no object justified today can be lost -- only the accepted ones get cheaper.
-#
-# That construction argument covers the DECLINE branch only; the ACCEPT branch was MEASURED
-# (2026-09-08). Seventeen nongrav-delivering fixtures were forced down it (MIN=20 with
-# NONGRAV_SUBSAMPLE_TARGET scaled per object, thinning 1.8x-8x) and compared against the
-# same objects with the subsample off: NO model flip and NO sign flip anywhere, so the
-# accept branch does not cost recall on this population. What it did cost, before the
-# nested-seed fix in _ng_evaluate above, was a small fit-quality drift -- summed |rms -
-# no-subsample| across the 17 fell 7.6x (0.0083" -> 0.0011") once the sub-model seed was
-# restored, nearly all of it 2026 NA1's deep-degeneracy arc (0.0070" -> 0.00008",
-# reproducible to 6 dp over two runs). Cost of the fix on that population: nil (662 vs 667
-# CPU s, both ~9% under the no-subsample 730). CAVEAT: those are FORCED subsamples on
-# 36-591-obs objects, not the >=2000-obs production regime -- 21P is the only regression
-# fixture that subsamples for real, and it agreed to 8-9 significant figures in all arms.
-NONGRAV_SUBSAMPLE_MIN_OBS = int(os.environ.get("PYROORB_NG_SUBSAMPLE_MIN", "2000"))
-NONGRAV_SUBSAMPLE_TARGET = 600
-
-
-def _ng_subsample_mask(ev, mask):
-    """A stratified subsample of `mask` for a discovery first round, or None when the
-    included set is at or below NONGRAV_SUBSAMPLE_MIN_OBS (the round then runs on `mask`).
-    Every calendar night keeps >= 1 obs (evenly spread within the night, like the fitter's
-    own _thin), then the evaluator's over-oppositions spread caps the total near
-    NONGRAV_SUBSAMPLE_TARGET while keeping each apparition's endpoints. Deterministic --
-    the fit must not depend on a random draw."""
-    idx = np.flatnonzero(np.asarray(mask, bool))
-    if len(idx) <= NONGRAV_SUBSAMPLE_MIN_OBS:
-        return None
-    days = np.floor(np.asarray(ev.times_tdb, float)[idx]).astype(np.int64)
-    uniq = np.unique(days)
-    per = max(1, NONGRAV_SUBSAMPLE_TARGET // len(uniq))
-    keep = []
-    for d in uniq:
-        g = idx[days == d]
-        if len(g) <= per:
-            keep.append(g)
-        else:
-            keep.append(g[np.linspace(0, len(g) - 1, per).round().astype(int)])
-    sub_idx = np.sort(np.concatenate(keep))
-    sub_idx = ev._spread_over_oppositions(sub_idx, NONGRAV_SUBSAMPLE_TARGET)
-    sub = np.zeros_like(np.asarray(mask, bool))
-    sub[sub_idx] = True
-    return sub
-
-
-def _ng_first_round(ev, test_mask, evaluate, info, verbose):
-    """Discovery round 1 -- `evaluate(mask) -> sel` -- on the subsample when the arc is large
-    enough to warrant one (_ng_subsample_mask), falling back to the full `test_mask` when
-    the subsample justifies nothing. Returns (sel, mask_used, subsampled). Records
-    `info["subsample"]` = {n_sub, n_full, declined} whenever a subsample was tried."""
-    sub = _ng_subsample_mask(ev, test_mask)
-    if sub is None:
-        return evaluate(test_mask), test_mask, False
-    n_sub, n_full = int(sub.sum()), int(test_mask.sum())
-    if verbose:
-        print(f"  discover: round 1 on a {n_sub}-of-{n_full} stratified subsample")
-    sel = evaluate(sub)
-    if sel["choice"] is None:
-        if verbose:
-            print("  discover: the subsample justified nothing; re-running round 1 on the full arc")
-        info["subsample"] = {"n_sub": n_sub, "n_full": n_full, "declined": True}
-        return evaluate(test_mask), test_mask, False
-    info["subsample"] = {"n_sub": n_sub, "n_full": n_full, "declined": False}
-    return sel, sub, True
-
-
-def _ng_settle(sel, test_mask, evaluate, max_nfev, info, verbose, reject_orig_n=None):
-    """The rejection round and the model selection, iterated to a FIXED POINT: reject with the
-    chosen model active, re-test on the new mask, and if the re-test prefers a DIFFERENT model,
-    reject again under that one -- until the model the mask was rejected under is the model the
-    re-test chooses, or NONGRAV_SETTLE_ROUNDS is spent.
-
-    One round is not enough because the rejection depends on the model: a richer model (srp2)
-    fits residuals a leaner one (yarkovsky) rejects, so the mask it leaves behind is the mask
-    for ITS explanation. Delivering the leaner model on that mask -- which is what a single
-    reject-then-retest does when the re-test switches -- ships a model on a set of observations
-    it never got to judge (2008 NA: round 1 srp2, rejection under srp2 keeps 7 obs yarkovsky
-    would drop, round 2 yarkovsky -- 124/131 @ 0.971" for what settles at 117/131 @ 0.829").
-
-    `evaluate(seed_state, mask)` runs the path's own _ng_evaluate; the chosen model is re-fit at
-    the tight tol SEEDED from its winning trial before rejecting (see discover_nongrav). Returns
-    (sel2, reject_mask): the last re-test and its mask, sel2["choice"] None if a re-test declined
-    (the caller reverts, as before). Records every round in info["settle"] and the totals in
-    info["rejected_round"] / info["redeemed_round"].
-
-    IF THE BUDGET RUNS OUT MID-FLIP, the fixed point was never reached: the last re-test
-    prefers a model the returned mask was NOT rejected under, and returning that pair ships
-    exactly the mismatch this function exists to prevent -- the caller delivers
-    `sel2["choice"]` on `reject_mask` without ever noticing. So the exhausted case pays one
-    final rejection under the model it is about to deliver, and records
-    `info["settled"] = False`.
-
-    What that trade buys and what it costs, stated plainly: after the final pass the mask
-    HAS been judged by the delivered model (the property whose absence cost 2008 NA 0.14"
-    above), but the model's justification was established on the PREVIOUS mask, since
-    re-testing again is what the budget just ran out of. Both properties together need an
-    unbounded loop, which is what NONGRAV_SETTLE_ROUNDS declines to run. Reverting to
-    gravity instead was considered and rejected: an oscillation means every round DID
-    justify some nongrav model (a `choice` of None breaks the loop immediately), so the
-    disagreement is over WHICH model, and answering "no force at all" is the one answer the
-    evidence rules out."""
-    import pyroorb.arc_extend as ae
-
-    def _reject_under(model_key, source_sel, mask):
-        """Fit `model_key` at the tight tol on `mask` and run the rejection round under it.
-        Returns the new mask. Factored out because the exhausted path must do exactly what
-        every round does -- a second copy here is how the two would drift."""
-        chosen = refine_nongrav(source_sel["grav"], model_key, mask=mask, max_nfev=max_nfev,
-                                revert_if_worse=False, profile_sigmas=False,
-                                seed_state=_lift_nongrav_state(
-                                    source_sel["models"][model_key]["fit"], model_key))
-        out = mask.copy()
-        ae.auto_reject_within_arc(chosen._ctx["ev"],           # nongrav-aware evaluator clone
-                                  out,
-                                  # _state is the 6-state + k A's; the rejector wants the 6
-                                  np.asarray(chosen._state, float)[:6],
-                                  orig_n=reject_orig_n)      # None = the whole-record guard
-        return out
-
-    model, mask_cur, rounds = sel["choice"], test_mask, []
-    # Set at the break, never inferred afterwards: the loop's last statement advances `model`
-    # to the re-test's choice, so a post-loop `model == sel2["choice"]` is True whether the
-    # fixed point was reached or the budget merely ran out.
-    settled = False
-    for _ in range(NONGRAV_SETTLE_ROUNDS):
-        reject_mask = _reject_under(model, sel, mask_cur)
-        # The re-test's GRAVITY baseline is seeded from the last converged GRAVITY orbit, never from
-        # the chosen model's 6-state: a nongrav solution's `a` has been traded against its A, and a
-        # gravity LM started there can settle in the wrong basin -- 2008 NA's third round put the
-        # gravity baseline at 11" rms on a mask a clean gravity fit holds at 1.4", and every trial
-        # then "gained +100%" against garbage. The trials, conversely, DO get the last round's
-        # solutions as warm starts (see _ng_evaluate).
-        grav6 = np.asarray(sel["grav"]._state, float)[:6]
-        sel2 = evaluate(grav6, reject_mask,
-                        {k: d["fit"] for k, d in sel["models"].items() if d.get("fit") is not None})
-        rounds.append({"under": model, "rejected": int((mask_cur & ~reject_mask).sum()),
-                       "redeemed": int((~mask_cur & reject_mask).sum()), "choice": sel2["choice"]})
-        if sel2["choice"] is None or sel2["choice"] == model:
-            settled = True
-            break
-        if verbose:
-            print(f"  discover: re-test prefers {sel2['choice']} over the {model} the mask was "
-                  f"rejected under -- settling again")
-        model, mask_cur, sel = sel2["choice"], reject_mask, sel2
-    if not settled:
-        # Budget spent with the re-test still preferring something else. Deliver its choice
-        # -- but on a mask that choice has judged (see the docstring).
-        if verbose:
-            print(f"  discover: {NONGRAV_SETTLE_ROUNDS} settle rounds spent and the re-test "
-                  f"still prefers {sel2['choice']} over {model} -- rejecting once more under "
-                  f"{sel2['choice']} and delivering unsettled")
-        final = _reject_under(sel2["choice"], sel2, reject_mask)
-        rounds.append({"under": sel2["choice"], "rejected": int((reject_mask & ~final).sum()),
-                       "redeemed": int((~reject_mask & final).sum()), "choice": None,
-                       "unsettled_final": True})
-        reject_mask = final
-    info["settled"] = bool(settled)
-    info["settle"] = rounds
-    info["rejected_round"] = sum(r["rejected"] for r in rounds)
-    info["redeemed_round"] = sum(r["redeemed"] for r in rounds)
-    return sel2, reject_mask
-
-
-def discover_nongrav(fit, max_nfev=NONGRAV_DISCOVER_NFEV, verbose=False):
-    """Automatically decide whether a NON-GRAVITATIONAL model is justified for a fit whose
-    gravity solution still shows a systematic residual trend, and -- if so -- return the orbit
-    refit with that model after a rejection round. Returns (fit_out, info).
-
-    Gate (physical regime only): a bound orbit with q < 1.4 au AND >= 2 oppositions (see
-    NONGRAV_Q_MAX_AU for why perihelion, not semi-major axis). Within that regime the
-    STATISTICAL SELECTION is the sole arbiter -- a model fires only if it clears the weighted-
-    chi2 effect-size bar AND the nested F-test AND the size-aware physical-plausibility ceiling
-    (see _ng_evaluate / _ng_choice). We deliberately do NOT pre-screen on a heuristic
-    systematic-trend flag: a population check vs JPL showed ident_check.systematic_misfit blocks
-    ~13/13 large-A2 Yarkovskys it can't see as a coherent per-night trend (e.g. 2020 GE, A2
-    -1.9e-12, recovered at chi2-gain 45%/z9.7), while passing force-model-deficient low-q
-    objects the selection then has to reject anyway -- it is a poor filter in both directions.
-    Dropping it recovers those detections at no measured false-positive cost (0 FP across the
-    very-low-q strong-GR control class, where the chi2 effect-size bar rejects the ~0-2% gains
-    a force-model trend produces). The caller is expected to have already done what it can
-    gravitationally (including the asteroid-perturber model).
-
-    Procedure (find_orb-style "turn the A's on and compare"): re-include every obs, mask off
-    the worst NONGRAV_DROP_WORST by sigma-residual, and hold THAT mask fixed while fitting
-    A1 / A2 / A1+A2 against the gravity baseline (see _ng_evaluate for the justification
-    rules). If a model is justified, switch it on, run ONE outlier-rejection round with the
-    nongrav active, then RE-TEST on the post-rejection mask -- keeping the nongrav only if it
-    is still justified there, else reverting to the original gravity fit.
-
-    NB: model selection is a raw-rms-gain + per-parameter significance heuristic; a nested
-    F-test / information criterion would be more principled."""
-    from pyroorb import ident_check
-    import pyroorb.arc_extend as ae
-
-    info = {"applied": None, "model": None, "reason": None}
-    a, _ = fit.semimajor_axis()
-    q, _ = fit.perihelion_distance()
-    n_opp = fit.n_oppositions()
-    sysdesc = ident_check.systematic_misfit(fit)     # reported for context, NOT gated on
-    info["gate"] = {"a": a, "q": q, "n_opp": n_opp, "systematic": sysdesc}
-    ctx = getattr(fit, "_ctx", None)
-    backend = ctx["backend"] if ctx else None
-    if ctx is None or not hasattr(backend, "predict_radec_jac_ng"):
-        info["reason"] = "needs the ASSIST backend (no nongrav force otherwise)"
-        return fit, info
-    if not (a is not None and a > 0 and q is not None and 0 < q < NONGRAV_Q_MAX_AU
-            and n_opp >= NONGRAV_MIN_OPP):
-        info["reason"] = f"gate not met (a={a}, q={q}, n_opp={n_opp})"
-        return fit, info
-    if verbose:
-        print(f"discover_nongrav: a={a:.3f} au, q={q:.3f} au, {n_opp} oppositions "
-              f"(systematic flag: {'yes' if sysdesc else 'no'}, not gated)")
-
-    ev = ctx["ev"]
-    # Undo any phase-bridge link relaxation so the gravity baseline (rms0, worst-obs selection)
-    # and every nongrav trial are compared at the obs' true weight -- the coherent far-apparition
-    # offset is the signal under test here, not something to keep down-weighted. (refine_nongrav
-    # also restores, defensively, for the direct UI path; both are idempotent.)
-    ev.restore_link_relaxation()
-    n = ev.n
-    # Re-include everything, then drop the worst NONGRAV_DROP_WORST by sigma-residual.
-    all_mask = np.ones(n, dtype=bool)
-    st_all, _ = ev.fit(np.asarray(fit._state, float), all_mask, thin=False)
-    worst = np.argsort(ev.resid_sigmas(st_all))[::-1][:NONGRAV_DROP_WORST]
-    test_mask = all_mask.copy()
-    test_mask[worst] = False
-    info["dropped"] = [int(i) for i in worst]
-
-    sel, _mask1, subsampled = _ng_first_round(
-        ev, test_mask,
-        lambda m: _ng_evaluate(ctx, st_all, fit.history, m, max_nfev, verbose), info, verbose)
-    # SRP-shaped signal the un-seeded srp trial MISSED: a radial inverse-square SRP (A1) is nearly
-    # degenerate with the semimajor axis, so the A1-only LM seeded from A1=0 sticks at the gravity
-    # solution and the cheap srp trial reads +0% (see refine_nongrav's profile_seed). Seeding EVERY
-    # discovery radial trial escapes this but is several-fold slower on the whole gated population
-    # (the seed + the tight tol it needs cost real time on large arcs) -- so we pay the profile-seed
-    # once, only when a NON-CIRCULAR structural tell says a force model is likely: the gravity fit
-    # gutted a coherent multi-night block of one apparition (_coherent_block_nights). That signal does
-    # NOT depend on the un-seeded trial escaping (unlike a z-threshold tell, which is circular -- it
-    # would need the escape it is trying to enable), so it fires exactly where the cheap trial goes
-    # blind (2026 NA1's grown 2-apparition arc: srp/srp2 stick at A1=0 while gravity guts the 2007
-    # apparition). We fit even an unusual (e.g. ~0.006 g/cm^3) A1 -- rocket bodies / dark comets are
-    # such high-area/mass objects -- and attach an advisory warning rather than declining it.
-    # `block_nights` doubles as the 'multiple tracklets' evidence for the delivery guard below.
-    block_nights = _coherent_block_nights(fit)
-    info["block_nights"] = block_nights
-    # The TELL alone buys the seed -- NOT "the tell fired and round 1 found nothing".
-    #
-    # The `sel["choice"] is None` conjunct that used to stand here was a COST guard, written when
-    # the hand-set effect-size floors made "found nothing" the usual round-1 outcome. It was never
-    # a claim that a justified model makes the radial seed pointless. Since selection became
-    # a BIC bar, round 1 justifies something far more often, so that conjunct silently stopped
-    # buying the seed on the few-apparition, deep-degeneracy arcs it exists for -- and having AN
-    # answer is not having the right FAMILY. 2026 NA1 is the shape of that failure (A2-only 0.886"
-    # against A1+A2's 0.530"); it survives today only because its round-1 choice happens to be None.
-    # The tell itself is the cost guard and always was: `_coherent_block_nights` demands a gutted
-    # coherent multi-night block, >=COHERENT_BLOCK_FRAC of ONE apparition, on a <=COHERENT_BLOCK_
-    # MAX_OPP arc -- it explicitly refuses 163693 Atira's 14-clean-plus-one-gutted shape. Stacking a
-    # second guard on a sufficient one bought almost no compute and cost reachability.
-    profile_srp = block_nights >= COHERENT_BLOCK_NIGHTS
-    if profile_srp:
-        _t0, _c0 = _stime.perf_counter(), _stime.process_time()
-        sel_seeded = _ng_evaluate(ctx, st_all, fit.history, _mask1, max_nfev, verbose,
-                                  profile_srp=True)   # the same mask round 1 was judged on
-        # What the seeded pass COST and DID, on the record: its price outside the suite is only
-        # measurable on the gate population, and a sweep row is where that lives.
-        info["profile_srp"] = {"cold": sel["choice"], "seeded": sel_seeded["choice"],
-                               "secs": round(_stime.perf_counter() - _t0, 3),
-                               "cpu": round(_stime.process_time() - _c0, 3)}
-        # KEEP THE BETTER, the same rule the seeded trial itself follows. The seeded pass should
-        # only ever ADD a radial option -- it changes the srp trial's seed and tol and nothing
-        # else -- but it does re-fit every trial, and a profile-seeded srp skips the rescue block
-        # that would otherwise populate `rescue_cache` for A1, so the two passes are not bit-equal.
-        # This ran only on the choice-is-None path before, where overwriting could not lose
-        # anything; now that it runs with a model already justified, refuse a swap that would
-        # UNJUSTIFY it. Declining also withdraws the flag, so the settle rounds below stay
-        # consistent with the selection they are re-testing.
-        # Keep the COLD comparison either way. A profile-seeded trial takes the `seed_state is
-        # None and not _radial_branch` branch out of refine_nongrav's diagnostic
-        # block, so its `diag` carries no `stalled` / `zero_axes` / `rescued` -- and this project's
-        # rule is that a coefficient of exactly 0.0 is a STALL, never a finding, with the two kept
-        # distinguishable downstream. Overwriting `sel` therefore throws away the only record that
-        # can tell them apart: 2008 NA's seeded srp still lands A1 = 0.000e+00, and without this
-        # the discovery record reports that zero with nothing to say which it is. (The loss is
-        # older than the decoupling above -- it applied to every choice-is-None object whose tell
-        # fired -- but the decoupling widens it, so fix it here.)
-        info["compare_cold"] = {k: {kk: v[kk] for kk in _NG_COMPARE_KEYS}
-                                for k, v in sel["models"].items()}
-        if sel_seeded["choice"] is not None or sel["choice"] is None:
-            sel = sel_seeded
-        else:
-            profile_srp = False
-        info["profile_srp"]["kept"] = profile_srp
-    info["compare"] = {k: {kk: v[kk] for kk in _NG_COMPARE_KEYS}
-                       for k, v in sel["models"].items()}
-    info["rms0"] = sel["rms0"]
-    info["compare_base"] = {"chi2_0": sel["chi2_0"], "N": sel["N"], "rms0": sel["rms0"]}
-    if sel["choice"] is None:
-        info["reason"] = "no nongrav model justified"
-        return _keep_better_gravity(ctx, fit, sel, info, verbose), info
-
-    # Justified on the frozen mask -> run a rejection round with the chosen model active,
-    # then re-test: rejecting obs changes the included set, rms, and significance, which can
-    # invalidate the selection (decision: re-test, keep only if still justified).
-    # Re-fit the chosen model at the TIGHT tol first: the comparison trial that picked it ran at
-    # the loose NONGRAV_DISCOVER_TOL, but the rejection round keys off this orbit's per-obs
-    # residuals, so it must be fully converged or it would reject a slightly different obs set
-    # (2007 XB23 is sensitive to exactly this). Only the rare detection path pays this fit.
-    # SEEDED FROM THE TRIAL THAT WON, not cold from gravity: the trial already found the valley
-    # floor (through its stall rescue or nested warm start, if it needed them), and a cold tight-
-    # tol re-fit can land somewhere else -- 2008 NA's delivery once stalled at A2 = 1.7e-15 on a
-    # mask where the trial had reached A2 z = 9.5, and shipped a 1.49" orbit for a 0.83" one.
-    # The seeded LM starts AT the minimum and only polishes it at the tight tol.
-    def _evaluate(seed6, mask, warm_fits):
-        return _ng_evaluate(ctx, seed6, fit.history, mask, max_nfev, verbose, warm_fits=warm_fits,
-                            profile_srp=profile_srp,
-                            cold=not subsampled)      # the subsample already ran the cold trials
-    sel2, reject_mask = _ng_settle(sel, test_mask, _evaluate, max_nfev, info, verbose)
-    info["retest"] = {k: {kk: v[kk] for kk in _NG_COMPARE_KEYS}
-                      for k, v in sel2["models"].items()}
-    info["retest_base"] = {"chi2_0": sel2["chi2_0"], "N": sel2["N"], "rms0": sel2["rms0"]}
-    if sel2["choice"] is None:
-        info["reason"] = "nongrav not justified after rejection round; reverted to gravity"
-        return _keep_better_gravity(ctx, fit, sel2, info, verbose), info
-
-    _mrec, _mstill = _ng_mask_recheck(ctx, sel2, reject_mask, max_nfev, verbose)
-    info["mask_recheck"] = _mrec
-    if not _mstill:
-        # `_mrec["why"]` already names its own bar and numbers (dBIC vs NONGRAV_BIC_MARGIN
-        # for Phase A, raw rms gain vs NONGRAV_MIN_RMS_GAIN for Phase B) -- appending a fixed
-        # "(margin N)" here used to cite the BIC margin even when Phase B's unrelated
-        # raw-visibility floor was what actually collapsed, which reads as if the dBIC bar
-        # failed when it was never evaluated.
-        info["reason"] = (f"same-data re-check: {_mrec.get('why', 'collapsed')}; "
-                          "reverted to gravity")
-        if verbose:
-            print("  discover: " + info["reason"])
-        return _keep_better_gravity(ctx, fit, sel2, info, verbose), info
-
-    # The comparison trials ran at the loose NONGRAV_DISCOVER_TOL (decision only). Re-fit the
-    # chosen model at the tight default so the DELIVERED orbit is fully converged (same precision
-    # as before this speedup -- the loose tol is confined to the throwaway comparison fits).
-    # Seeded from the re-test's winning trial, for the reason given at `chosen`.
-    _ast = _nongrav_asteroids_gate(fit)
-    info["asteroids"] = bool(_ast)
-    final = refine_nongrav(sel2["grav"], sel2["choice"], mask=reject_mask,
-                           max_nfev=max_nfev, revert_if_worse=False, asteroids=_ast,
-                           seed_state=_lift_nongrav_state(sel2["models"][sel2["choice"]]["fit"],
-                                                          sel2["choice"]))
-    if _ast:
-        _rec, _still = _asteroids_detection_recheck(ctx, sel2["grav"], final, reject_mask,
-                                                    sel2["choice"], sel2["N"])
-        info["asteroids_recheck"] = _rec
-        if not _still:
-            info["reason"] = (f"perturbed re-check: dBIC {_rec['dbic']:.1f} < "
-                              f"{NONGRAV_BIC_MARGIN:.0f} -- the planets-only justification was "
-                              "absorbing the missing asteroid perturbers; reverted to gravity")
-            if verbose:
-                print("  discover: " + info["reason"])
-            return _keep_better_gravity(ctx, fit, sel2, info, verbose), info
-    # Delivery guard. This is a DATA-CONFIDENCE gate, NOT a physics test -- the
-    # tracklet count does not change the implied density (that is fixed by A1 and H); it changes how
-    # much we trust the DETECTION IS REAL vs. an artifact. An implausible density already tells us the
-    # body is not a normal rock; the question the gate answers is whether that odd A1 is a genuine
-    # signal or junk. If it is carried by a coherent systematic across MULTIPLE tracklets it is a real
-    # object with unusual properties (candidate dark comet / lost rocket body) worth flagging even
-    # though the numbers are odd; if it rests on a SINGLE tracklet it is far more likely bad astrometry
-    # or a mislink, so default back to gravity (dropping that tracklet). So YES -- the same A1 can be a
-    # detection on a well-covered arc and noise on a one-night one; that is correct (a coefficient
-    # pinned by one bad night is genuinely less trustworthy), and it is a confidence call, not a claim
-    # about the physics. A physically REASONABLE coefficient is always reported (no tracklet gate). See
-    # _coherent_block_nights.
-    # The guard reads the WARNING KINDS, not the warning: it is a rule about a RADIAL A1
-    # whose implied density is off (or whose sign is), resting on too little data. The A2 size
-    # ceiling became advisory on 2026-08-25 and its note joined the same warning string -- which
-    # made this guard silently veto every over-ceiling Yarkovsky on a <2-block arc (2011 TB4 lost
-    # a z=3.9 A2 that way while the trace said "choice=yarkovsky" twice). Advisory means advisory.
-    _H = None
-    try:
-        _H = final.absolute_magnitude()[0]
-    except Exception:
-        pass
-    import pyroorb.nongrav as _ng
-    _, _kinds = _ng.nongrav_physical_warnings(final.nongrav_params, _H, with_kinds=True)
-    if (_kinds & {"a1_negative", "a1_density"}) and block_nights < COHERENT_BLOCK_NIGHTS:
-        info["model"] = None
-        info["reason"] = (f"nongrav physically implausible and supported by <{COHERENT_BLOCK_NIGHTS} "
-                          f"tracklets ({block_nights}); reverted to gravity")
-        return _keep_better_gravity(ctx, fit, sel2, info, verbose), info
-    if not _ng_delivery_sane(final, fit, sel2, info, verbose):
-        return _keep_better_gravity(ctx, fit, sel2, info, verbose), info
-    info["applied"] = True
-    info["model"] = sel2["choice"]
-    info["rms"] = final.rms_residual()
-    info["params"] = dict(final.nongrav_params)
-    info["sigmas"] = dict(final.nongrav_sigmas)
-    if verbose:
-        ps = "  ".join(f"{nm}={final.nongrav_params[nm]:+.3e}±{final.nongrav_sigmas[nm]:.1e}"
-                       for nm in final.nongrav_params)
-        print(f"discover_nongrav: applied {sel2['choice']}  rms={info['rms']:.3f}\"  {ps}")
-    return final, info
-
-
-# --- automatic COMET out-gassing discovery (the parallel system) -------------------------
-# The comet analogue of discover_nongrav. Comet non-gravs are PHYSICALLY different from the
-# asteroid Yarkovsky/SRP family: they are driven by water-ice sublimation, so they use the
-# Marsden-Sekanina-Yeomans g(r) law (steep roll-off past ~2.8 au, nongrav.COMET_GR) rather than
-# 1/r^2, the RADIAL term A1 is expected to dominate, and -- crucially -- the signal is detectable
-# within a SINGLE perihelion passage rather than as a secular multi-revolution drift. So this path
-# does NOT inherit the asteroid gate (q<1.4 au, >=2 oppositions); it triggers on a cometary
-# designation (C//P//D//I/) OR a dynamically-cometary Tisserand parameter (T_J <= COMET_TJ_MAX),
-# with no apparition requirement, and selects via a NESTED model sequence (radial A1 -> +transverse
-# A2 -> +normal A3) keeping the most complex step whose added term is statistically justified over
-# the previous one. The STATISTICS remain the sole arbiter inside the gate -- same chi2 effect-size
-# + nested-F-test + plausibility philosophy as the asteroid path. ON by default
-# (PYROORB_AUTO_COMET_NONGRAV=0 to disable); when it fires it WINS the overlap (the asteroid discovery
-# is skipped for that object -- see the _finalize wiring).
-COMET_TJ_MAX = 3.01         # Tisserand-vs-Jupiter trigger: at/below this the orbit is dynamically
-                            # cometary (the Jupiter-family regime is 2<T_J<3); 3.01 leaves a thin
-                            # margin for transition objects. A C//P//D//I/ designation triggers
-                            # regardless.
-COMET_MIN_OBS = 10          # need enough astrometry to meaningfully fit up to 3 out-gassing terms
-COMET_Q_MAX = 4.0           # perihelion floor on the T_J trigger: the model is the Marsden WATER-ICE
-                            # g(r) (scale r0=2.808 au, steep roll-off beyond), so an object whose
-                            # perihelion never gets within ~3 au of the Sun cannot sublimate detectably
-                            # -- at q=4 au g(r) is ~3e-5 of its 1-au value, so the comet fit can only
-                            # ever DECLINE. Skipping it there is a pure speed win with no behavior
-                            # change (e.g. Jupiter Trojans like 33822, q=4.34, T_J=2.88 -- dynamically
-                            # cometary but never warm). A C//P//D//I/ designation still triggers
-                            # regardless of q. The highest-q object we must still CHECK is the
-                            # retrograde Jupiter co-orbital 514107 BZ509 (q=3.18), well under the floor.
-# Each step is judged on its INCREMENTAL improvement over the previous one (see _ng_comet_choice):
-# the added A-terms must clear the asteroid path's BIC bar (NONGRAV_BIC_MARGIN) AND a
-# nested F-test, with every coefficient physically plausible. The hand-set effect-size floor
-# (COMET_CHI2_GAIN) and z cut (COMET_MIN_Z) were retired from selection 2026-09-14 for the reason
-# BIC selection retired the asteroid ones -- a FRACTIONAL chi2 bar demands ever more from exactly the dense
-# long arcs where a force is most detectable: 2I's comet1 cut chi2 8322 -> 7697 over 6696
-# residuals (8%, dBIC 616, z 28) and was refused, so the fit clipped the arc's ends to cope. Kept
-# as constants for reference only.
-COMET_CHI2_GAIN   = 0.15    # RETIRED from selection (see above)
-COMET_FTEST_ALPHA = 0.05    # nested F-test significance for each added term
-COMET_MIN_Z       = 5.5     # RETIRED from selection (see above)
-
-# Comet out-gassing model sequence, in nested order of increasing complexity (radial first, the physical
-# prior for sublimation thrust): A1, then +A2, then +A3. All ride the COMET_GR sublimation law.
-_NG_COMET_TRIALS = (("comet1", ("A1",)),
-                    ("comet2", ("A1", "A2")),
-                    ("comet3", ("A1", "A2", "A3")))
 _COMET_PREFIXES = ("C/", "P/", "D/", "I/")   # cometary designation prefixes (long-period, periodic,
-                                             # defunct/lost, interstellar)
 
 
-def _comet_phys_ok(f, axes):
-    """Physical-plausibility test for the comet out-gassing family: a generous magnitude ceiling on
-    every fitted A coefficient (nongrav.comet_a_is_plausible), since comet nongravs run orders of
-    magnitude larger than asteroid Yarkovsky and the chi2/F-test bars do the real discrimination."""
-    import pyroorb.nongrav as ng
-    return all(ng.comet_a_is_plausible(f.nongrav_params.get(nm, 0.0)) for nm in axes)
-
-
-def _comet_step_justified(prev_chi2, prev_k, chi2, k, N):
-    """Is adding the terms that take a (prev_k-6)-A model to a (k-6)-A model statistically
-    warranted? The INCREMENTAL BIC, (prev_chi2 - chi2) - dp*ln(N) over the dp=k-prev_k added
-    parameters, must reach NONGRAV_BIC_MARGIN AND the nested F-test must be significant at
-    COMET_FTEST_ALPHA. Shared by the lazy model sequence evaluator (_comet_continue) and
-    the final selection (_ng_comet_choice) so the two stay exactly consistent."""
-    from scipy.stats import f as _f_dist
-    dp = k - prev_k
-    dof = N - k
-    if dof <= 0 or chi2 <= 0 or dp <= 0 or prev_chi2 <= 0:
-        return False
-    F_inc = ((prev_chi2 - chi2) / dp) / (chi2 / dof)
-    ftest_ok = (float(_f_dist.sf(F_inc, dp, dof)) < COMET_FTEST_ALPHA) if F_inc > 0 else False
-    return _dbic(prev_chi2, chi2, dp, N) >= NONGRAV_BIC_MARGIN and ftest_ok
-
-
-def _comet_model_step(key):
-    """(prev_chi2_key, prev_k, k) bookkeeping for model sequence step `key`: its own free-parameter count k
-    and the previous step's index into the order ("comet1" -> gravity baseline). Returns (i, prev_k,
-    k) where i is the step index (0-based)."""
-    order = ["comet1", "comet2", "comet3"]
-    axes_of = dict(_NG_COMET_TRIALS)
-    i = order.index(key)
-    prev_k = 6 if i == 0 else 6 + len(axes_of[order[i - 1]])
-    k = 6 + len(axes_of[key])
-    return order, i, prev_k, k
-
-
-def _comet_continue(out, key):
-    """Lazy model-sequence predicate for _ng_evaluate: AFTER step `key` has been fitted and scored, decide
-    whether the NEXT step is worth fitting. Continue only if `key` itself is justified over the
-    previous step -- if it is not, the nested selection would stop here anyway, so fitting comet2/
-    comet3 would be wasted work (the common decline path on dynamically-cometary asteroids)."""
-    m = out["models"].get(key)
-    if m is None or not m.get("phys_ok") or not np.isfinite(m.get("chi2", float("inf"))):
-        return False
-    order, i, prev_k, k = _comet_model_step(key)
-    prev_chi2 = out["chi2_0"] if i == 0 else out["models"][order[i - 1]]["chi2"]
-    return _comet_step_justified(prev_chi2, prev_k, m["chi2"], k, out["N"])
-
-
-def _ng_comet_choice(models, out):
-    """Nested-model selection for the comet out-gassing family. Climb comet1 -> comet2 ->
-    comet3, accepting each step only if it is justified OVER THE PREVIOUS one (see
-    _comet_step_justified) AND every coefficient is physically plausible. The first step (comet1) is
-    tested against the gravity baseline. Returns the highest justified step, or None. 'Most
-    conservative justified' = stop adding terms as soon as the next term is not warranted (a comet3
-    over a clean comet2, say, must EARN its A3). Steps the lazy evaluator never fitted are simply
-    absent from `models`, which naturally stops the climb at the same place."""
-    N = out["N"]
-    prev_chi2 = out["chi2_0"]                          # gravity baseline for the first step
-    chosen = None
-    for key in ("comet1", "comet2", "comet3"):
-        m = models.get(key)
-        if m is None or not m.get("phys_ok") or not np.isfinite(m.get("chi2", float("inf"))):
-            break
-        _, _, prev_k, k = _comet_model_step(key)
-        if _comet_step_justified(prev_chi2, prev_k, m["chi2"], k, N):
-            chosen, prev_chi2 = key, m["chi2"]         # accept and keep climbing
-        else:
-            break                                      # next term not warranted -> stop (conservative)
-    return chosen
-
-
-def _ng_comet_choice_accum(models, out):
-    """_ng_comet_choice with the comparison made against the best step ACCEPTED so far
-    (gravity until one is), not the step immediately below: a step that is not justified
-    is skipped, not a wall. Used by the apparition-wise extension's model sequence only. On a
-    multi-apparition comet arc the radial A1 is nearly the semimajor axis and cannot
-    express the transverse thrust that changes the period between perihelia, so comet1
-    can gain 14% over gravity (one point under COMET_CHI2_GAIN) while comet2 gains 97% --
-    and the strict model sequence, breaking at comet1, delivered nothing for an arc the extension
-    had just shown the model holds. The added terms still have to EARN their place: the
-    same incremental gain / F-test / z bars, on dp = the number of terms added over the
-    accepted step (two, when comet2 is judged straight against gravity)."""
-    N = out["N"]
-    prev_chi2, prev_k = out["chi2_0"], 6
-    chosen = None
-    for key in ("comet1", "comet2", "comet3"):
-        m = models.get(key)
-        if m is None or not m.get("phys_ok") or not np.isfinite(m.get("chi2", float("inf"))):
-            continue
-        _, _, _, k = _comet_model_step(key)
-        if _comet_step_justified(prev_chi2, prev_k, m["chi2"], k, N):
-            chosen, prev_chi2, prev_k = key, m["chi2"], k
-    return chosen
-
-
-def _comet_continue_accum(out, key):
-    """Lazy model-sequence predicate paired with _ng_comet_choice_accum: keep climbing after an
-    unjustified step (the next one may be the answer), stop only after a step that failed
-    to FIT (no finite chi2 -- the seeds are gone) or once comet3 has been tried."""
-    m = out["models"].get(key)
-    return m is not None and np.isfinite(m.get("chi2", float("inf")))
 
 
 def _is_comet_designation(fit):
@@ -4180,631 +2191,6 @@ def _is_comet_designation(fit):
         if any(s.startswith(p) for p in _COMET_PREFIXES) or re.match(r"^\d+[PDI](?:$|[/-])", s):
             return True
     return False
-
-
-def _comet_tisserand(fit):
-    """Tisserand parameter vs Jupiter from the fitted a/e/i, computed CHEAPLY (no MOID, unlike
-    FittedOrbit.tisserand_jupiter -> orbit_classification). Returns None if a/e/i are unavailable."""
-    from pyroorb import hazard
-    try:
-        a, e, i = fit._val("a"), fit._val("e"), fit._val("i")
-        if a is None or e is None or i is None:
-            return None
-        return hazard.tisserand_jupiter(a, e, i)
-    except Exception:
-        return None
-
-
-# Apparition-wise extension under the comet model (see _comet_extend_apparitions). The
-# acceptance bars are the ones the gravity linker already applies to an apparition it has
-# just joined: its INCLUDED obs must sit at a sane median normalized residual after one
-# rejection round (DISCORDANT_SIGMA), it must keep at least this fraction of its obs
-# (an apparition the rejection guts is one the model does not fit, however low the
-# survivors' median), and the whole fit's normalized rms must not blow up on joining.
-#
-# WHY NOT A BIC / LIKELIHOOD-RATIO BAR, like _comet_step_justified and NONGRAV_BIC_MARGIN?
-# Because those answer a structurally DIFFERENT question. A model sequence step adds PARAMETERS to a
-# FIXED dataset: chi2 can only fall, the models are nested, and dp*ln(N) is exactly the price
-# of the extra freedom. A join adds OBSERVATIONS at a FIXED parameter count (comet3, 9
-# parameters throughout): chi2 can only RISE, the two fits are densities over different sample
-# spaces, and there is no dp to charge. "Does chi2 grow by less than ln(N) per added obs" is
-# not a model-selection statement -- it is a goodness-of-fit statement about the new data, and
-# it can be made to answer "join everything" or "join nothing" by choice of constant. The
-# right instrument for "do these obs come from this orbit?" is a GOF test on the added
-# residuals, and that is what these bars are -- a deliberately ROBUST one, because the
-# alternative hypothesis is contamination (junk astrometry, a mislinked night), not a shifted
-# mean, and a chi2 SUM is destroyed by the handful of blunders every real apparition carries.
-#
-# WHAT EACH BAR IS WORTH, measured on the one validation object (21P, full trace of the seven
-# join trials, engine at 2788b05, seed rms_n 0.896 so the rms bar stood at 1.5):
-#   obs[7416..7422]   7 obs 2020   kept 3/7    med 4.43  rn 0.91  refused -- median AND fraction
-#   obs[7423..7433]  11 obs 2024   kept 11/11  med 2.42  rn 0.90  refused -- MEDIAN ALONE
-#   obs[3200..3218]  19 obs 2012   kept 17/19  med 1.08  rn 0.87  JOINED
-#   obs[2735..3199] 465 obs 2011   kept 415/465 med 1.55 rn 0.90  JOINED
-#   obs[2364..2734] 371 obs 2005   rejection removed the whole apparition (no threshold reached)
-#   obs[1573..2359] 787 obs 1997   kept 202/787 med 2.00 rn 1.01  refused -- FRACTION ALONE
-#   obs[311..1564] 1254 obs 1985   rejection removed the whole apparition (no threshold reached)
-# So only two of the seven verdicts were decided by a threshold at all, each by a DIFFERENT
-# one, and 1997 is precisely the case the fraction bar exists for: rejection deleting 74% of an
-# apparition to bring the survivors' median to the bar. A GOF test on post-rejection survivors
-# would have taken it -- that test is circular, which is why the fraction clause is not
-# redundant with the median clause. WHAT WOULD FALSIFY THIS: an object where an apparition the
-# MPC's own solution includes is refused on the fraction bar while its survivors fit cleanly and
-# the excluded obs are demonstrably a separate contaminant tracklet (then the bar wants to be
-# per-tracklet, not per-apparition).
-#
-# Two of the three constants are NOT new to this path -- that is the point of reusing them:
-# DISCORDANT_SIGMA (2.0) is the engine-wide discordant-apparition bar (_has_discordant_opposition)
-# and COMET_EXT_KEEP_FRAC (0.5) is the gravity linker's own `survivors >= max(3, ncl//2)`
-# (arc_extend._activate_clusters). COMET_EXT_RMS_N_FACTOR is the genuinely new one, and the
-# trace above says plainly what it is worth on 21P: NOTHING. Every trial's rn landed in
-# 0.87-1.01 against a 1.5 bar, so any factor >= ~1.13 gives 21P the same answer. Treat it as an
-# UNCALIBRATED SAFETY NET against a join that bends the orbit to absorb a contaminant (the
-# relative analogue of arc_extend.ACTIVATE_KEEP_NORM, relative because a comet's seed apparition
-# sits near 1 sigma, not far below it) -- not as a tuned threshold. It cannot be calibrated from
-# this object; doing so needs a second comet on this path.
-COMET_EXT_KEEP_FRAC = 0.5
-COMET_EXT_ANCHOR_FRAC = 0.25    # a clean apparition must carry this fraction of the richest clean
-                                # one's obs to be preferred as the (most recent) anchor
-COMET_EXT_RMS_N_FACTOR = 1.5
-COMET_EXT_MODEL = "comet3"      # the step the extension is judged under: the FULL Marsden set,
-                                # the most the model family can express, so an apparition is
-                                # refused only when NO comet model holds it. The model sequence then
-                                # re-decides comet1/2/3 on the final mask. Measured on 21P: 2011
-                                # joins the 2018+2024 arc at median 1.41 sigma (399/465 kept)
-                                # under comet3 and sits at 2.05 sigma (303/465) under comet2 --
-                                # the same LM to the same tolerance, so not convergence.
-
-
-# --- the extension's PURE decisions -----------------------------------------------------
-# Everything below is arithmetic that used to sit inline in _comet_extend_apparitions,
-# lifted out UNCHANGED (same expressions, same order, same short-circuits) so the
-# orchestration rules -- which apparition seeds the growth, what order the rest are tried
-# in, which side of the arc a refusal blocks, what counts as a join, which refusals get a
-# second look -- can be unit-tested offline. Before the split the only thing that exercised
-# any of them was the 21P benchmark fixture, which the routine suite does not run.
-
-
-def _ext_seed_candidates(t, clusters, richest, hi0):
-    """The apparitions eligible to RE-SEED the growth, most recent first: later than
-    everything currently included (t[cs] > hi0) and rich enough to seed a comet fit --
-    at least COMET_EXT_ANCHOR_FRAC of the richest included apparition's obs, so an 11-obs
-    2024 fragment does not outrank 4197 obs from 2018. The caller tries them in this order
-    and takes the first that actually fits (rms_n <= CATASTROPHIC_RMS_N)."""
-    out = []
-    for (cs, ce) in sorted(clusters, key=lambda c: -t[c[0]]):
-        if t[cs] <= hi0 or ce - cs + 1 < max(FIT_MIN_OBS, COMET_EXT_ANCHOR_FRAC * richest):
-            continue
-        out.append((cs, ce))
-    return out
-
-
-class _ExtBlocks:
-    """The refusal ledger: a refused apparition BLOCKS its side of the arc for every
-    apparition beyond it that is no richer than itself. If the model cannot hold 1985's
-    1254 obs it has no business claiming 1984's four beyond them -- a handful of loose old
-    positions cannot refute the model, so they must not be allowed to extend it past an
-    apparition that did. Two deliberate escapes: a RICHER apparition beyond a refusal is
-    still tried (2011's 465 obs behind the refused 19-obs tail of its own apparition), and
-    a refusal of fewer than COMET_MIN_OBS blocks nothing (too little astrometry to have
-    said anything about the model).
-
-    A block is judged against the arc AS IT STANDS (`blocked` takes the current lo/hi): a
-    refusal bounds how far the model may be carried PAST it, so once a richer apparition has
-    joined beyond it -- the arc went around it on the strength of that join -- it bounds
-    nothing any more, and a poorer apparition further out gets its hearing. The hearing is
-    the full trial (fit, rejection round, _ext_join_ok), so a sparse far apparition that IS
-    a mislinkage is still refused on its own residuals; what the stale block denied was the
-    trial, not the verdict. (Refusals are recorded when the apparition sits at the arc's
-    edge -- the growth order never tries an interior one -- so this has to be decided at
-    query time, not at `add`.)"""
-
-    def __init__(self, t):
-        self._t = np.asarray(t, float)
-        self.blocks = []             # (side, time, n_obs) of each refusal
-
-    def add(self, cs, ce, lo):
-        """Record the refusal of obs[cs..ce] against an arc whose earliest included time is
-        `lo`: the side is 'lo' when the apparition sits before the arc, 'hi' otherwise."""
-        t = self._t
-        self.blocks.append(("lo" if t[ce] < lo else "hi",
-                            float(t[ce] if t[ce] < lo else t[cs]), ce - cs + 1))
-
-    def blocked(self, cs, ce, lo, hi):
-        """Is obs[cs..ce] foreclosed, given an arc currently spanning [lo, hi]? A block the
-        arc has since grown around (a 'hi' refusal at or before `hi`, a 'lo' one at or after
-        `lo`) is stale and counts for nothing."""
-        t = self._t
-        n_c = ce - cs + 1
-        for side, tb, nb in self.blocks:
-            if nb < COMET_MIN_OBS or nb < n_c:
-                continue
-            if side == "lo" and tb < lo and t[ce] < tb:
-                return True
-            if side == "hi" and tb > hi and t[cs] > tb:
-                return True
-        return False
-
-
-def _ext_next_apparition(todo, t, hi):
-    """Which of the remaining apparitions to try next: forward in time first (the nearest
-    one later than the arc's current end `hi`), backward -- latest-first among what is left
-    -- only once nothing later remains. By design: the apparitions being observed now are
-    the ones the orbit is for."""
-    later = [c for c in todo if t[c[0]] > hi]
-    return (min(later, key=lambda c: t[c[0]]) if later
-            else max(todo, key=lambda c: t[c[1]]))
-
-
-def _ext_join_ok(rn, rn0, med, frac):
-    """The join verdict for a trialled apparition: the whole fit must still be an orbit
-    (CATASTROPHIC_RMS_N) and must not have blown up on joining (COMET_EXT_RMS_N_FACTOR x the
-    seed's normalized rms, floored at 1.0 so a better-than-sigma seed does not set an
-    unreachably tight bar), the joined apparition's surviving obs must sit at a sane median
-    normalized residual (DISCORDANT_SIGMA), and it must have SURVIVED the rejection round
-    (COMET_EXT_KEEP_FRAC) -- an apparition the rejection guts is one the model does not fit,
-    however low the survivors' median. These are the bars the gravity linker already applies
-    to an apparition it has just joined."""
-    return bool(np.isfinite(rn) and rn <= CATASTROPHIC_RMS_N
-                and rn <= COMET_EXT_RMS_N_FACTOR * max(rn0, 1.0)
-                and med <= DISCORDANT_SIGMA and frac >= COMET_EXT_KEEP_FRAC)
-
-
-def _ext_interior_refusals(refused, t, lo, hi):
-    """Refusals that now sit strictly INSIDE the grown arc. An apparition refused against a
-    shorter arc (the 19-obs tail of 2011 at 2.2 sigma, judged from 2018 alone) is a
-    different question once the arc spans it, and joining an interior gap cannot extend the
-    arc anywhere -- so those, and only those, get a second look."""
-    return [r for r in refused if lo < t[r["obs"][0]] and t[r["obs"][1]] < hi]
-
-
-def _comet_extend_apparitions(ctx, fit, max_nfev, verbose=False):
-    """Grow the included set ONE APPARITION AT A TIME under the comet out-gassing model, from
-    the apparition(s) `fit` holds, forward in time first (nearest later apparition), then
-    backward. For each not-yet-included
-    apparition: switch it on, re-fit COMET_EXT_MODEL seeded from the current solution, run
-    one rejection round under the model, re-fit, and keep it only if it survived that
-    round (COMET_EXT_KEEP_FRAC of its obs, median <= DISCORDANT_SIGMA) without inflating the
-    whole fit's normalized rms past COMET_EXT_RMS_N_FACTOR x. Returns (ctx, fit, mask,
-    warm_fits, record) -- the (possibly re-anchored) ctx and seed fit the extension ran on,
-    the extended mask, the last converged comet fits keyed by model for the model sequence's warm
-    start, and a record of what joined and what was refused -- or None if nothing joined.
-
-    Why this exists: discover_comet_nongrav's premise is "re-include EVERYTHING; the gravity
-    exclusions were the missing force". That is right when one A1/A2 spans the arc (10P,
-    103P) and wrong when it does not: 21P's out-gassing has changed between apparitions
-    (Sekanina 1993, Krolikowska 2001), so no constant Marsden set holds its 1900-2024 arc,
-    the full-arc model sequence delivers a 491" orbit, _ng_delivery_sane refuses it, and the
-    engine falls back to ONE apparition -- while the MPC's own published orbit fits three
-    (2011-2024, A1+A2, 4322 of 4698 obs at rms_n 0.92). This is the middle answer: the
-    LARGEST arc the model actually holds, decided apparition by apparition on the same
-    residual bars the gravity linker uses, with the model sequence, its rejection settle and
-    _ng_delivery_sane still the last word on the mask it hands back.
-
-    Epoch: the seed apparition is re-anchored ONCE at its own mid-epoch
-    (_reanchor_apparition) and the evaluator then stays there through the growth, like the
-    MPC's own solution, whose epoch sits years outside its arc. Re-anchoring at each accepted
-    join was considered and not done: it rebuilds the evaluator per step for an LM that
-    converges as it is."""
-    import pyroorb.arc_extend as ae
-    ev = ctx["ev"]
-    n = ev.n
-    base_mask = np.asarray(fit._mask, bool).copy()
-    clusters = _clusters(ev.times_tdb)
-    if all(base_mask[cs:ce + 1].any() for (cs, ce) in clusters):
-        return None
-    t = np.asarray(ev.times_tdb, float)
-    # THE SEED APPARITION: the most recent clean one that is well enough observed to seed a
-    # comet fit -- at least COMET_EXT_ANCHOR_FRAC of the richest included apparition's obs, so
-    # an 11-obs 2024 fragment does not outrank 4197 obs from 2018 -- rather than the richest
-    # one the catastrophic stage handed over. By design: when the arc cannot
-    # be held whole, the orbit that matters is the one for the apparitions being observed
-    # NOW, not a good orbit for 1897; the growth order below is forward in time first for
-    # the same reason.
-    # REGRESSION NOTE: if comets on this path start delivering a poorer orbit that traces
-    # back to a weak or badly placed seed apparition, A/B this choice first (richest vs
-    # most-recent, and COMET_EXT_ANCHOR_FRAC) against the commit that introduced it before
-    # looking elsewhere. The everything-mask path (10P, 103P) never comes through here.
-    richest = max(int(base_mask[cs:ce + 1].sum()) for (cs, ce) in clusters)
-    hi0 = float(t[base_mask].max())
-    for (cs, ce) in _ext_seed_candidates(t, clusters, richest, hi0):
-        try:
-            m = np.zeros(n, dtype=bool); m[cs:ce + 1] = True
-            st, result = ev.fit(np.asarray(fit._state, float)[:6], m, max_nfev=ACTIVATE_NFEV)
-            if float(ev.rms_norm(st, m)) <= CATASTROPHIC_RMS_N:
-                st, result = ev.fit(st, m, thin=False)
-                cand = _build_orbit(ctx, st, m, result, fit.history)
-                if cand.rms_normalized() <= CATASTROPHIC_RMS_N:
-                    if verbose:
-                        print(f"  extend: seeding from the most recent well-observed clean "
-                              f"apparition obs[{cs}..{ce}] ({ce - cs + 1} obs) instead of the "
-                              f"richest ({richest})")
-                    fit, base_mask = cand, m
-                    break
-        except Exception:
-            continue
-    # ... re-anchored at ITS epoch (the full-arc evaluator can sit decades away), when the
-    # included set is one apparition and the ctx can rebuild the evaluator.
-    inc_apps = [(cs, ce) for (cs, ce) in clusters if base_mask[cs:ce + 1].any()]
-    if len(inc_apps) > 1:
-        # A few STRAGGLERS -- included apparitions holding under COMET_EXT_ANCHOR_FRAC of the
-        # richest one's included obs -- do not make a multi-apparition arc: they are what a
-        # redemption round leaves behind, not an apparition the orbit holds. Left in, they
-        # kept the evaluator at the full arc's mid-epoch, where the comet LM cannot converge:
-        # 21P's perturber refit redeemed 5 of 153 obs of a 1900s apparition, the evaluator
-        # stayed at 1962 fifty-six years from the data, and the extension stalled 44 chi2 above
-        # what the same obs and model reach at the seed apparition's own epoch. So anchor on
-        # the dominant apparition alone; the stragglers' apparitions join the growth queue and
-        # get the full join trial like any other. Kept only when that re-anchor succeeds.
-        counts = [int(base_mask[cs:ce + 1].sum()) for (cs, ce) in inc_apps]
-        top = int(np.argmax(counts))
-        rest = [k for k in range(len(inc_apps))
-                if k != top and counts[k] >= COMET_EXT_ANCHOR_FRAC * counts[top]]
-        if not rest:
-            cs, ce = inc_apps[top]
-            m = np.zeros(n, dtype=bool)
-            m[cs:ce + 1] = base_mask[cs:ce + 1]
-            try:
-                st, result = ev.fit(np.asarray(fit._state, float)[:6], m, thin=False)
-                narrowed = _build_orbit(ctx, st, m, result, fit.history)
-                re = _reanchor_apparition(narrowed, cs, ce, verbose)
-            except Exception:
-                re = None
-            if re is not None:
-                if verbose:
-                    print(f"  extend: {sum(counts) - counts[top]} straggler obs in "
-                          f"{len(inc_apps) - 1} other apparition(s) set aside for the growth")
-                fit = re
-                ctx = fit._ctx
-                ev = ctx["ev"]
-                base_mask = np.asarray(fit._mask, bool).copy()
-                inc_apps = [(cs, ce)]
-    elif len(inc_apps) == 1:
-        re = _reanchor_apparition(fit, inc_apps[0][0], inc_apps[0][1], verbose)
-        if re is not None:
-            fit = re
-            ctx = fit._ctx
-            ev = ctx["ev"]
-            base_mask = np.asarray(fit._mask, bool).copy()
-    todo = [(cs, ce) for (cs, ce) in clusters if not base_mask[cs:ce + 1].any()]
-    try:
-        cur = refine_nongrav(fit, COMET_EXT_MODEL, mask=base_mask, max_nfev=max_nfev,
-                             revert_if_worse=False, profile_sigmas=False,
-                             tol=NONGRAV_DISCOVER_TOL)
-    except Exception as ex:
-        if verbose:
-            print(f"  extend: seed {COMET_EXT_MODEL} fit failed ({type(ex).__name__}: {ex})")
-        return None
-    # Settle the seed apparition UNDER THE MODEL before judging anyone against it: the
-    # gravity fit it arrives on could not reject (an out-gassing comet's single apparition
-    # is misfit by gravity end to end, so nothing stands out) and every later join would be
-    # measured against residuals inflated by that junk. One rejection round + re-fit, the
-    # same treatment each joining apparition gets. `orig_n` on every rejection here: the
-    # masks are subsets of the record (see auto_reject).
-    cur_mask = base_mask.copy()
-    try:
-        ae.auto_reject_within_arc(cur._ctx["ev"], cur_mask, np.asarray(cur._state, float)[:6],
-                                  orig_n=int(cur_mask.sum()))
-        if cur_mask.sum() != base_mask.sum():
-            cur = refine_nongrav(fit, COMET_EXT_MODEL, mask=cur_mask, max_nfev=max_nfev,
-                                 revert_if_worse=False, profile_sigmas=False,
-                                 tol=NONGRAV_DISCOVER_TOL,
-                                 seed_state=_lift_nongrav_state(cur, COMET_EXT_MODEL))
-    except Exception:
-        cur_mask = base_mask.copy()
-    rn0 = float(cur.rms_normalized())
-    if not np.isfinite(rn0):
-        return None
-    if verbose:
-        print(f"  extend: seed {COMET_EXT_MODEL} on {int(cur_mask.sum())} obs "
-              f"({int(base_mask.sum())} in, one rejection round): rms_n {rn0:.2f}, growing "
-              "apparition by apparition")
-    joined, refused = [], []
-
-    def _try(cs, ce, cur, cur_mask):
-        """Join apparition obs[cs..ce] to `cur_mask` under the model: fit, one rejection
-        round, re-fit, judge. Returns (ok, rec, cand, trial); on an exception ok is False
-        and cand/trial are None."""
-        trial = cur_mask.copy()
-        trial[cs:ce + 1] = True
-        tag = f"obs[{cs}..{ce}] ({ce - cs + 1} obs, JD {t[cs]:.0f})"
-        try:
-            cand = refine_nongrav(fit, COMET_EXT_MODEL, mask=trial, max_nfev=max_nfev,
-                                  revert_if_worse=False, profile_sigmas=False,
-                                  tol=NONGRAV_DISCOVER_TOL,
-                                  seed_state=_lift_nongrav_state(cur, COMET_EXT_MODEL))
-            ae.auto_reject_within_arc(cand._ctx["ev"], trial, np.asarray(cand._state, float)[:6],
-                                      orig_n=int(trial.sum()))
-            if not trial[cs:ce + 1].any():
-                raise ValueError("rejection removed the whole apparition")
-            cand = refine_nongrav(fit, COMET_EXT_MODEL, mask=trial, max_nfev=max_nfev,
-                                  revert_if_worse=False, profile_sigmas=False,
-                                  tol=NONGRAV_DISCOVER_TOL,
-                                  seed_state=_lift_nongrav_state(cand, COMET_EXT_MODEL))
-            rs = cand._ctx["ev"].resid_sigmas(np.asarray(cand._state, float)[:6])
-            kept = trial[cs:ce + 1]
-            med = float(np.median(rs[cs:ce + 1][kept]))
-            frac = float(kept.sum()) / float(ce - cs + 1)
-            rn = float(cand.rms_normalized())
-        except Exception as ex:
-            if verbose:
-                print(f"  extend: {tag} refused ({type(ex).__name__}: {ex})")
-            return False, {"obs": [cs, ce], "of": int(ce - cs + 1),
-                           "why": f"{type(ex).__name__}: {ex}"}, None, None
-        ok = _ext_join_ok(rn, rn0, med, frac)
-        rec = {"obs": [cs, ce], "kept": int(kept.sum()), "of": int(ce - cs + 1),
-               "median_sigma": round(med, 2), "rms_n": round(rn, 3)}
-        if verbose:
-            print(f"  extend: {tag}: kept {rec['kept']}/{rec['of']}, median {med:.2f} sigma, "
-                  f"fit rms_n {rn:.2f} -> {'JOINED' if ok else 'refused'}")
-        return ok, rec, cand, trial
-
-    blocks = _ExtBlocks(t)           # the refusal ledger (see _ExtBlocks)
-    while todo:
-        lo = float(t[cur_mask].min()); hi = float(t[cur_mask].max())
-        # Judged afresh each round, never culled: a block can go stale when a richer
-        # apparition joins past it (see _ExtBlocks.blocked), and the apparition it held
-        # back is only foreclosed for as long as the block stands.
-        open_ = [c for c in todo if not blocks.blocked(*c, lo, hi)]
-        if not open_:
-            break
-        cs, ce = _ext_next_apparition(open_, t, hi)   # forward in time first
-        todo.remove((cs, ce))
-        ok, rec, cand, trial = _try(cs, ce, cur, cur_mask)
-        if ok:
-            joined.append(rec)
-            cur, cur_mask = cand, trial
-        else:
-            refused.append(rec)
-            blocks.add(cs, ce, lo)
-    # Second look at refusals now INSIDE the arc (see _ext_interior_refusals).
-    if joined:
-        lo = float(t[cur_mask].min()); hi = float(t[cur_mask].max())
-        for rec in _ext_interior_refusals(refused, t, lo, hi):
-            cs, ce = rec["obs"]
-            ok, rec2, cand, trial = _try(cs, ce, cur, cur_mask)
-            if ok:
-                refused.remove(rec)
-                rec2["retried"] = True
-                joined.append(rec2)
-                cur, cur_mask = cand, trial
-    if not joined:
-        return None
-    warm = {COMET_EXT_MODEL: cur}
-    # comet1's warm seed too: the nested model sequence must justify comet1 over gravity BEFORE it
-    # looks at comet2, and a cold comet1 LM from the gravity baseline on a multi-apparition
-    # comet arc (which gravity cannot hold) may never converge -- in which case the model sequence
-    # would break at step one and decline the arc the extension just built.
-    try:
-        warm["comet1"] = refine_nongrav(fit, "comet1", mask=cur_mask, max_nfev=max_nfev,
-                                        revert_if_worse=False, profile_sigmas=False,
-                                        tol=NONGRAV_DISCOVER_TOL,
-                                        seed_state=_lift_nongrav_state(cur, "comet1"))
-    except Exception:
-        pass
-    return ctx, fit, cur_mask, warm, {"joined": joined, "refused": refused,
-                                      "seed_obs": ([int(inc_apps[0][0]), int(inc_apps[0][1])]
-                                                   if len(inc_apps) == 1 else None),
-                                      "epoch_tdb": float(ctx["epoch_tdb"]),
-                                      "seed_rms_n": round(rn0, 3),
-                                      "n_included": int(cur_mask.sum())}
-
-
-def discover_comet_nongrav(fit, max_nfev=NONGRAV_DISCOVER_NFEV, verbose=False):
-    """Automatically decide whether a COMET OUT-GASSING model (Marsden A1/A2/A3 on the water-ice
-    g(r)) is justified, and -- if so -- return the orbit refit with that model after a rejection
-    round. The comet analogue of discover_nongrav. Returns (fit_out, info).
-
-    Gate (trigger only -- see the module comment above): a C//P//D//I/ designation OR a Tisserand-
-    vs-Jupiter <= COMET_TJ_MAX. There is NO multi-apparition requirement: comet out-gassing is
-    detectable within a single perihelion passage, so a long-period one-apparition comet (e.g.
-    C/2002 X5) qualifies. Within the gate the STATISTICAL SELECTION is the sole arbiter: a nested
-    model sequence (comet1 -> comet2 -> comet3) keeps the most complex step whose added term clears the
-    incremental chi2 effect-size bar AND a nested F-test AND the plausibility ceiling (see
-    _ng_comet_choice).
-
-    Procedure mirrors discover_nongrav: re-include EVERY obs, mask off the worst NONGRAV_DROP_WORST
-    by sigma-residual, hold that mask fixed while fitting the model sequence, and -- if a model is justified
-    -- switch it on, run ONE outlier-rejection round with the model active, then re-test on the
-    post-rejection mask, keeping the model only if it is still justified there, else reverting to
-    the gravity fit. The final delivered orbit is re-fit at the tight tol."""
-    import pyroorb.arc_extend as ae
-
-    info = {"applied": None, "model": None, "reason": None}
-    a, _ = fit.semimajor_axis()
-    tj = _comet_tisserand(fit)
-    is_comet_desig = _is_comet_designation(fit)
-    info["gate"] = {"a": a, "tisserand_jupiter": tj, "comet_designation": is_comet_desig}
-    ctx = getattr(fit, "_ctx", None)
-    backend = ctx["backend"] if ctx else None
-    if ctx is None or not hasattr(backend, "predict_radec_jac_ng"):
-        info["reason"] = "needs the ASSIST backend (no nongrav force otherwise)"
-        return fit, info
-    q, _ = fit.perihelion_distance()
-    # A large-perihelion object on a cometary T_J (a Jupiter Trojan/co-orbital) never warms enough to
-    # out-gas water ice, so the Marsden model can only decline -- skip the (~1 s) comet fit there. The
-    # q-floor only EXCLUDES when q is known and clearly large; a comet designation always overrides.
-    tj_trigger = (tj is not None and tj <= COMET_TJ_MAX
-                  and not (q is not None and q > COMET_Q_MAX))
-    triggered = is_comet_desig or tj_trigger
-    if not triggered:
-        info["reason"] = f"gate not met (comet_desig={is_comet_desig}, T_J={tj}, q={q})"
-        return fit, info
-
-    ev = ctx["ev"]
-    # Restore any phase-bridge link relaxation: the coherent far-apparition offset is the signal
-    # the comet model exists to fit, not something to keep down-weighted (see discover_nongrav).
-    ev.restore_link_relaxation()
-    n = ev.n
-    if n < COMET_MIN_OBS:
-        info["reason"] = f"too few obs for a comet fit (n={n} < {COMET_MIN_OBS})"
-        return fit, info
-    if verbose:
-        print(f"discover_comet_nongrav: a={a if a is None else f'{a:.3f}'} au, "
-              f"T_J={tj if tj is None else f'{tj:.3f}'}, comet_desig={is_comet_desig}")
-
-    # Re-include everything, then drop the worst NONGRAV_DROP_WORST by sigma-residual (ranked at the
-    # reactivated full-arc gravity solution, like discover_nongrav -- this gives a STABLE obs
-    # selection; ranking at the clean-mask state instead destabilised which obs were dropped).
-    all_mask = np.ones(n, dtype=bool)
-    st_all, _ = ev.fit(np.asarray(fit._state, float), all_mask, thin=False)
-    worst = np.argsort(ev.resid_sigmas(st_all))[::-1][:NONGRAV_DROP_WORST]
-    test_mask = all_mask.copy()
-    test_mask[worst] = False
-    info["dropped"] = [int(i) for i in worst]
-
-    final, sel_last = _comet_nested_models(ctx, fit, st_all, test_mask, info, max_nfev, verbose)
-    if final is not None:
-        return final, info
-
-    # The full-arc premise failed -- nothing justified, or the model could not span the
-    # re-included arc -- while the incoming fit holds whole apparitions EXCLUDED and gravity
-    # cannot hold the everything-mask either. Then the exclusions were never a judgement
-    # about those apparitions, only a gravity-only fit's inability to reach them, and the
-    # honest answer lies between "everything" and "one apparition": grow the arc under the
-    # model, apparition by apparition, and let the same model sequence judge THAT mask. See
-    # _comet_extend_apparitions. Gated on both conditions so a comet whose gravity fit
-    # legitimately rejected a contaminant apparition is left exactly as it was.
-    own_mask = np.asarray(fit._mask, bool)
-    stranded = any(not own_mask[cs:ce + 1].any() for (cs, ce) in _clusters(ev.times_tdb))
-    try:
-        rn_all = float(ev.rms_norm(st_all, all_mask))
-    except Exception:
-        rn_all = float("nan")
-    if stranded and (not np.isfinite(rn_all) or rn_all > CATASTROPHIC_RMS_N):
-        first_reason = info.get("reason")
-        ext = _comet_extend_apparitions(ctx, fit, max_nfev, verbose)
-        if ext is not None:
-            ctx_e, fit_e, ext_mask, warm, rec = ext
-            info["extension"] = rec
-            info["extension"]["full_arc_reason"] = first_reason
-            info["extension"]["full_arc_rms_n"] = round(rn_all, 2) if np.isfinite(rn_all) else None
-            if verbose:
-                print(f"  extend: full arc failed ({first_reason}); model sequence on the extended "
-                      f"{int(ext_mask.sum())}-obs mask")
-            ext_info = {}
-            # The extended mask is a SUBSET of the record, so the settle's rejection guard is
-            # measured against it (reject_orig_n); and its model sequence judges each step against
-            # the best step ACCEPTED so far rather than the one just below it (see
-            # _ng_comet_choice_accum): on a multi-apparition comet arc A1 alone can be
-            # worthless (it is nearly the semimajor axis) while A1+A2 is the whole answer.
-            final, sel_ext = _comet_nested_models(ctx_e, fit_e, np.asarray(fit_e._state, float)[:6],
-                                           ext_mask, ext_info, max_nfev, verbose,
-                                           warm_fits=warm,
-                                           choice_fn=_ng_comet_choice_accum,
-                                           continue_fn=_comet_continue_accum,
-                                           reject_orig_n=int(ext_mask.sum()))
-            info["extension"]["ladder"] = ext_info
-            if final is not None:
-                for k in ("applied", "model", "rms", "params", "sigmas", "reason"):
-                    if k in ext_info:
-                        info[k] = ext_info[k]
-                info["reason"] = None
-                return final, info
-            info["reason"] = (f"{first_reason}; apparition-wise extension joined "
-                              f"{len(rec['joined'])} apparition(s) but the model sequence then "
-                              f"declined ({ext_info.get('reason')})")
-            if verbose:
-                print("  discover: " + info["reason"])
-            return _keep_better_gravity(ctx, fit, sel_last, info, verbose), info
-        elif verbose:
-            print("  extend: no apparition joined under the comet model")
-    return _keep_better_gravity(ctx, fit, sel_last, info, verbose), info
-
-
-def _comet_nested_models(ctx, fit, st_seed, test_mask, info, max_nfev, verbose, warm_fits=None,
-                  choice_fn=None, continue_fn=None, reject_orig_n=None):
-    """The comet discovery proper on ONE frozen `test_mask`: model sequence round 1 (subsampled on
-    a large arc), the reject/re-test settle, the same-data re-check, the tight delivery
-    re-fit, the asteroid-perturber re-check and _ng_delivery_sane. Returns (final, sel) --
-    `final` the delivered model orbit, or None with `info["reason"]` set and `sel` the last
-    selection (for the caller's _keep_better_gravity). `st_seed` seeds the gravity baseline;
-    `warm_fits` ({model_key: fit}) warm-starts round 1's steps (the apparition-wise
-    extension hands its converged solutions in this way). Factored out of
-    discover_comet_nongrav (2026-09-06) so the everything-mask attempt and the extended-mask
-    attempt run the identical procedure; behavior-neutral for the former."""
-    ev = ctx["ev"]
-    choice_fn = choice_fn or _ng_comet_choice
-    continue_fn = continue_fn or _comet_continue
-    _keys = ("rms", "chi2", "chi2_gain", "F", "pval", "ftest_ok", "z", "phys_ok", "params", "diag")
-    # NOT warm-started from a published orbit's A's: tried and measured a null (see
-    # _fit_from_mpc_seed) -- the model sequence's cold trials plus the nested / previous-round warm
-    # starts are what decide, on this arc as on every other.
-    sel, _mask1, subsampled = _ng_first_round(
-        ev, test_mask,
-        lambda m: _ng_evaluate(ctx, st_seed, fit.history, m, max_nfev, verbose,
-                               warm_fits=warm_fits,
-                               trials=_NG_COMET_TRIALS, phys_fn=_comet_phys_ok,
-                               choice_fn=choice_fn, continue_fn=continue_fn),
-        info, verbose)
-    info["compare"] = {k: {kk: v[kk] for kk in _keys} for k, v in sel["models"].items()}
-    info["rms0"] = sel["rms0"]
-    info["compare_base"] = {"chi2_0": sel["chi2_0"], "N": sel["N"], "rms0": sel["rms0"]}
-    if sel["choice"] is None:
-        info["reason"] = "no comet model justified"
-        return None, sel
-
-    # Justified on the frozen mask -> re-fit the chosen model at the TIGHT tol (the comparison
-    # trials ran loose), run ONE rejection round with it active, then re-test on the new mask.
-    # Seeded from the winning trial's solution (see discover_nongrav's `chosen`).
-    def _evaluate(seed6, mask, warm_fits):
-        return _ng_evaluate(ctx, seed6, fit.history, mask, max_nfev, verbose, warm_fits=warm_fits,
-                            trials=_NG_COMET_TRIALS, phys_fn=_comet_phys_ok,
-                            choice_fn=choice_fn, continue_fn=continue_fn,
-                            cold=not subsampled)      # the subsample already ran the cold trials
-    sel2, reject_mask = _ng_settle(sel, test_mask, _evaluate, max_nfev, info, verbose,
-                                   reject_orig_n=reject_orig_n)
-    info["retest"] = {k: {kk: v[kk] for kk in _keys} for k, v in sel2["models"].items()}
-    info["retest_base"] = {"chi2_0": sel2["chi2_0"], "N": sel2["N"], "rms0": sel2["rms0"]}
-    if sel2["choice"] is None:
-        info["reason"] = "comet model not justified after rejection round; reverted to gravity"
-        return None, sel2
-
-    _mrec, _mstill = _ng_mask_recheck(ctx, sel2, reject_mask, max_nfev, verbose, comet=True)
-    info["mask_recheck"] = _mrec
-    if not _mstill:
-        # `_mrec["why"]` already names its own bar and numbers (dBIC vs NONGRAV_BIC_MARGIN
-        # for Phase A, raw rms gain vs NONGRAV_MIN_RMS_GAIN for Phase B) -- appending a fixed
-        # "(margin N)" here used to cite the BIC margin even when Phase B's unrelated
-        # raw-visibility floor was what actually collapsed, which reads as if the dBIC bar
-        # failed when it was never evaluated.
-        info["reason"] = (f"same-data re-check: {_mrec.get('why', 'collapsed')}; "
-                          "reverted to gravity")
-        if verbose:
-            print("  discover: " + info["reason"])
-        return None, sel2
-
-    # Re-fit the chosen model at the tight default for delivery (full precision), seeded from the
-    # re-test's winning trial (see discover_nongrav's `chosen`).
-    _ast = _nongrav_asteroids_gate(fit)
-    info["asteroids"] = bool(_ast)
-    final = refine_nongrav(sel2["grav"], sel2["choice"], mask=reject_mask,
-                           max_nfev=max_nfev, revert_if_worse=False, asteroids=_ast,
-                           seed_state=_lift_nongrav_state(sel2["models"][sel2["choice"]]["fit"],
-                                                          sel2["choice"]))
-    if _ast:
-        _rec, _still = _asteroids_detection_recheck(ctx, sel2["grav"], final, reject_mask,
-                                                    sel2["choice"], sel2["N"])
-        info["asteroids_recheck"] = _rec
-        if not _still:
-            info["reason"] = (f"perturbed re-check: dBIC {_rec['dbic']:.1f} < "
-                              f"{NONGRAV_BIC_MARGIN:.0f} -- the planets-only justification was "
-                              "absorbing the missing asteroid perturbers; reverted to gravity")
-            if verbose:
-                print("  discover: " + info["reason"])
-            return None, sel2
-    if not _ng_delivery_sane(final, fit, sel2, info, verbose):
-        return None, sel2
-    info["applied"] = True
-    info["model"] = sel2["choice"]
-    info["rms"] = final.rms_residual()
-    info["params"] = dict(final.nongrav_params)
-    info["sigmas"] = dict(final.nongrav_sigmas)
-    if verbose:
-        ps = "  ".join(f"{nm}={final.nongrav_params[nm]:+.3e}±{final.nongrav_sigmas[nm]:.1e}"
-                       for nm in final.nongrav_params)
-        print(f"discover_comet_nongrav: applied {sel2['choice']}  rms={info['rms']:.3f}\"  {ps}")
-    return final, sel2
 
 
 # --- constrained fits (find_orb's limited_orbit / evaluate_limited_orbit) ----------------
@@ -4985,6 +2371,8 @@ def reanchor_fit_to_epoch(fit, new_epoch_tdb, mask=None):
     new_epoch_tdb = float(new_epoch_tdb)
     if abs(new_epoch_tdb - old_epoch) < 1e-9:
         return fit
+    if fit.center_held:
+        raise ValueError("this short arc's orbit is held to its planet at its own epoch")
     new_base = backend.build_base_sim(new_epoch_tdb)
     # Propagate in the force model this orbit was FITTED in. ev2 below reuses the fit's own
     # predictor (an asteroid-polished fit carries a 16-perturber partial), so propagating
@@ -5042,104 +2430,6 @@ ASTEROID_A_RANGE = (1.7, 4.5)    # main-belt semi-major axis (au): where the 16 
 # asteroid fit holds obs gravity rejected, the same test also runs on the ASTEROID fit's obs set
 # (gravity's own set can exclude exactly the apparitions only the perturbers fit).
 ASTEROID_KEEP_RMS = 0.02         # arcsec: minimum same-obs RMS improvement to keep the perturbers
-
-
-# Auto-detect-center thresholds. The TRIGGER is find_orb's domain test
-# (find_best_fit_planet): is the object inside a giant planet's Hill sphere / sphere of influence?
-# -- run on the converged position, so a satellite is caught even when its heliocentric fit is
-# perfectly good (a short satellite arc fits heliocentrically). A poor heliocentric rms is a
-# SECONDARY trigger (there the converged position is unreliable, so we lean on the obs-based Hill
-# cone). Acceptance: the planetocentric orbit must be BOUND (find_orb's ecc<1.01 fly-by reset) and
-# fit at least as well as heliocentric (the planet frame is the correct one, not merely better).
-AUTO_CENTER_HILL_FACTOR = 1.2    # trigger if within this * Hill radius of a giant planet
-AUTO_CENTER_TRIGGER_RMS = 30.0   # arcsec -- above this the heliocentric state is garbage: re-fit, don't reframe
-AUTO_CENTER_MAX_SAT_RMS = 5.0    # arcsec -- absolute quality bar for the garbage-case planet re-fit
-
-
-def autodetect_center(fit, obs, obscodes, desig="object", meta=None, verbose=False):
-    """Auto-detect a natural-satellite (planetocentric) orbit. OPT-IN post-fit step
-    (mirrors refine_asteroids / refine_nongrav): given a converged HELIOCENTRIC ``fit``, decide
-    whether the object is actually orbiting a giant planet and, if so, return a re-fitted
-    planetocentric FittedOrbit (with ``.center`` set). Otherwise returns the input fit unchanged.
-
-    Method (find_orb ``find_best_fit_planet``): the TRIGGER is the gravitational-domain test --
-    is the object inside a giant planet's Hill sphere (`planetocentric.dominating_planet`)? -- run
-    on EVERY fit's converged position, so a satellite is caught even when a short arc fits
-    heliocentrically fine (find_orb likewise never gates on residual). A poor heliocentric rms is a
-    secondary trigger for the garbage-fit case (long, curved arcs, where the converged position is
-    unreliable). The planet is then confirmed + identified from the OBSERVATIONS
-    (`satellite_candidate`, an obs-based Hill-cone test that doesn't depend on the fit), we re-fit
-    about it (the planet-hinted seed via ``center=``), and ACCEPT only if the planetocentric orbit
-    is BOUND (find_orb's ecc>1.01 fly-by reset) and fits at least as well as heliocentric. A Trojan
-    / co-orbital sits ~5 au from the planet (outside the Hill sphere), so it stays heliocentric.
-    Never raises: any failure returns the original heliocentric fit."""
-    import pyroorb.planetocentric as _pc
-    try:
-        helio_rms = fit.rms_residual()
-        near = _pc.dominating_planet(fit.state_vector(), fit.epoch_tdb,
-                                     factor=AUTO_CENTER_HILL_FACTOR)
-    except Exception:
-        return fit
-    poor = bool(helio_rms and helio_rms >= AUTO_CENTER_TRIGGER_RMS)
-    if near is None and not poor:
-        return fit                        # not inside any Hill sphere and fits fine -> not a satellite
-    # Confirm + identify the planet from the OBSERVATIONS (robust to a garbage converged position):
-    # does the object track inside a giant planet's Hill cone across the arc?
-    try:
-        geom = _observer_geometry(obs, obscodes)
-        cand = _pc.satellite_candidate(geom["obs_ra"], geom["obs_dec"],
-                                       geom["Robs"], geom["times_tdb"])
-    except Exception as ex:
-        if verbose:
-            print(f"[auto-center] detection failed: {type(ex).__name__}: {ex}")
-        return fit
-    if cand is None:
-        if verbose:
-            why = f"inside {near}'s Hill sphere" if near else f"poor heliocentric fit (rms {helio_rms:.0f}\")"
-            print(f"[auto-center] {why} but the arc is not inside any giant planet's Hill cone; "
-                  f"staying heliocentric")
-        return fit
-    planet, med_sep, hill_deg = cand
-    # CASE A -- the heliocentric fit already converged (not garbage): just REFRAME it about the
-    # planet (find_orb's approach -- the central body is a reporting transform, NOT a re-fit). The
-    # same physical orbit, reported planetocentrically, at the same (good) rms. A bound reframe is a
-    # captured satellite; an unbound one (ecc>1.01) is a hyperbolic fly-by through the Hill sphere,
-    # which find_orb resets to heliocentric.
-    if not poor:
-        pel = _pc.planetocentric_elements(fit.state_vector(), fit.epoch_tdb, planet)
-        if pel["bound"]:
-            fit.center = planet
-            if verbose:
-                print(f"[auto-center] DETECTED satellite of {planet} (reframed the converged "
-                      f"heliocentric orbit, rms {helio_rms:.3f}\"): a={pel['a']:.5f} au e={pel['e']:.3f}")
-            return fit
-        if verbose:
-            print(f"[auto-center] inside {planet}'s Hill sphere but the orbit is unbound "
-                  f"(hyperbolic fly-by, ecc={pel['e']:.2f}); staying heliocentric")
-        return fit
-    # CASE B -- the heliocentric fit is garbage (a long, curved satellite arc the heliocentric IOD
-    # can't fit): re-fit from the planet-hinted seed to RECOVER the orbit, and accept a bound orbit
-    # that actually fits (absolute quality bar; the garbage heliocentric rms is no yardstick).
-    if verbose:
-        print(f"[auto-center] poor heliocentric fit (rms {helio_rms:.0f}\") within {planet}'s Hill "
-              f"cone; re-fitting from the planet-hinted seed")
-    try:
-        sat = fit_orbit(obs, obscodes, desig=desig, meta=meta, verbose=verbose, center=planet)
-        pel = _pc.planetocentric_elements(sat.state_vector(), sat.epoch_tdb, planet)
-        sat_rms = sat.rms_residual()
-    except Exception as ex:
-        if verbose:
-            print(f"[auto-center] satellite re-fit failed: {type(ex).__name__}: {ex}")
-        return fit
-    if not (pel["bound"] and sat_rms < AUTO_CENTER_MAX_SAT_RMS):
-        if verbose:
-            print(f"[auto-center] declined: satellite rms {sat_rms:.2f}\", bound={pel['bound']} "
-                  f"(need bound + rms < {AUTO_CENTER_MAX_SAT_RMS}\")")
-        return fit
-    if verbose:
-        print(f"[auto-center] DETECTED satellite of {planet}: rms {sat_rms:.3f}\" "
-              f"(heliocentric was {helio_rms:.0f}\"), planetocentric a={pel['a']:.5f} au e={pel['e']:.3f}")
-    return sat
 
 
 def _self_excluding(backend):
@@ -5303,254 +2593,12 @@ def refine_asteroids(fit, force=False, max_iter=6, verbose=False, mask=None):
     return fit2
 
 
-@fit_covariance
-def post_discovery_tail(f, obscodes, radar_rows=(), verbose=False):
-    """_finalize's POST-DISCOVERY tail for an orbit whose nongrav model was discovered on a
-    FINISHED fit (discover_nongrav_after_field): the radar refine, the final stale-exclusion
-    reclaim and the delivered verification, with the radar rows exactly as _finalize passes
-    them. Returns ``(f, model)`` -- the orbit and the model it actually carries.
-
-    The radar rows matter: without them the discovered orbit stayed optical-only and the
-    verification judged it optically where _finalize lets radar adjudicate. Measured on the
-    radar fixtures with a nongrav model: Bennu's Yarkovsky was reverted (optical dBIC 11.4 <
-    15, where the radar solve gives A2 -4.40e-14) and 2003 HM kept A2 -2.6e-14 at 0.71" where
-    the radar solve gives -1.17e-13 at 0.50".
-
-    ONE try per step, none of them silent: a blanket ``except Exception: pass`` put back the
-    swallow _delivered_verification is emphatic about ("fail loud, never open"), and left the
-    reported model holding the PRE-tail model whenever a step raised. Each failure lands on
-    ``nongrav_warning``, the advisory channel the CLI and the web panel render, and the model
-    is re-read from the delivered orbit unconditionally."""
-    radar_rows = list(radar_rows or [])
-    if radar_rows and os.environ.get("PYROORB_RADAR", "1") != "0":
-        try:
-            import pyroorb.radar as _radar
-            f = _radar.refine_radar(f, radar_rows, obscodes, verbose=verbose)
-        except Exception as ex:
-            _ng_warn_on(f, f"the radar refine of the discovered orbit did not complete "
-                           f"({type(ex).__name__}: {ex}) -- this orbit is optical only")
-    try:
-        f = _final_reclaim(f, radar_rows, obscodes)
-    except Exception as ex:
-        _ng_warn_on(f, f"the post-delivery reclaim did not complete "
-                       f"({type(ex).__name__}: {ex}) -- this is the pre-reclaim orbit")
-    try:
-        f = _delivered_verification(f, radar_rows)
-    except Exception as ex:
-        _ng_warn_on(f, f"the delivered-model verification did not complete "
-                       f"({type(ex).__name__}: {ex}) -- the model was kept and is "
-                       f"UNVERIFIED; treat the coefficients as provisional")
-    return f, getattr(f, "nongrav_model", None)
-
-
-# Delivery polish of a discovered nongrav orbit. The delivered LM can stop on its step test far
-# above its own minimum: measured on 25 multi-return comets and 23 nongrav fixtures, 43P's
-# comet3 sat at chi2 7931 where the same obs reach ~5930 (and, converged, comet2 -- JPL's model,
-# A1 3.98e-9 / A2 1.33e-10 against 4.2e-9 / 1.3e-10 -- is the justified rung), 2007 XB23's
-# Yarkovsky at 57 where ~31 is reached; the other 46 did not move. A re-seed loop on every
-# delivery-tolerance refit INSIDE discovery made two objects worse (a different intermediate
-# state sends the later settle elsewhere), so the polish acts on the finished orbit only:
-# same model, same obs, keep-the-better, nothing downstream.
-NG_POLISH_ROUNDS = 4         # full-budget LM rounds, each seeded from the last
-NG_POLISH_NFEV = 400         # per round (the discovery comparison budget is 40)
-NG_POLISH_REL = 1e-4         # stop once a round gains less than this fraction of chi2
-NG_POLISH_STILL = 1e-3       # last round still gaining this much: try a second epoch
-                             # (43P: still falling after 6 x 400 at its 2010.8 epoch,
-                             # converged in a few evals at the arc's middle)
-
-
-def _ng_chi2(f):
-    return float(f.rms_normalized()) ** 2 * f.n_resids()
-
-
-def _ng_polish_rounds(base, model, mask, seed, asteroids):
-    """Full-budget LM rounds of `model` from `seed`, each from the last; (fit, chi2) of the
-    lowest, or (None, inf) when none converged to a finite chi2."""
-    best, best_c, cur = None, float("inf"), np.asarray(seed, float)
-    last_gain = 0.0
-    for _ in range(NG_POLISH_ROUNDS):
-        f = refine_nongrav(base, model, mask=mask, max_nfev=NG_POLISH_NFEV,
-                           revert_if_worse=False, profile_seed=False, profile_sigmas=False,
-                           seed_state=cur, asteroids=asteroids)
-        c = _ng_chi2(f)
-        if not np.isfinite(c) or c >= best_c:
-            last_gain = 0.0
-            break
-        last_gain = (best_c - c) / c if np.isfinite(best_c) else 1.0
-        best, best_c = f, c
-        if last_gain < NG_POLISH_REL:
-            break
-        cur = _lift_nongrav_state(f, model)
-    return best, best_c, last_gain
-
-
-def _ng_polish_other_epoch(fit, model, mask, asteroids):
-    """The same model solved at the median included observation's epoch, the orbit carried
-    there along its own nongrav trajectory (fit, chi2), or (None, inf)."""
-    from pyroorb.ephemerides import _nongrav_pair
-    from pyroorb.products import fit_asteroids
-    ctx = fit._ctx
-    t = np.asarray(ctx["times_tdb"], float)[np.asarray(mask, bool)]
-    ep = float(np.median(t))
-    if abs(ep - float(fit.epoch_tdb)) < 30.0:
-        return None, float("inf")
-    pair = _nongrav_pair(fit)
-    _ast = fit_asteroids(fit)
-    st = ctx["backend"].predict_state(ctx["fit_base"], float(fit.epoch_tdb),
-                                      np.asarray(fit._state, float)[:6], ep, nongrav=pair,
-                                      **({"asteroids": _ast} if _ast else {}))
-    st = np.asarray(st, float)
-    if not np.all(np.isfinite(st)):
-        return None, float("inf")
-    base = reanchor_fit_to_epoch(fit, ep, mask=mask)
-    seed = _lift_nongrav_state(fit, model)
-    seed[:6] = st
-    f, c, _ = _ng_polish_rounds(base, model, mask, seed, asteroids)
-    return f, c
-
-
-def _ng_reselect_comet(fit, polished, asteroids):
-    """After a polish that moved chi2 past the BIC margin, ask the comet model sequence's
-    one-step question again on CONVERGED neighbours: is the delivered rung still justified
-    over the one below, and is the one above justified over it? Returns (fit, model, note)."""
-    import pyroorb.nongrav as ng
-    order = ["comet1", "comet2", "comet3"]
-    model = polished.nongrav_model
-    if model not in order:
-        return polished, model, None
-    mask = np.asarray(polished._mask, bool)
-    N = polished.n_resids()
-    k = {m: 6 + len(ng.model(m)["params"]) for m in order}
-    i = order.index(model)
-    c_cur = _ng_chi2(polished)
-    if i > 0:
-        below = order[i - 1]
-        f_b, c_b, _ = _ng_polish_rounds(polished, below, mask,
-                                        _lift_nongrav_state(polished, below), asteroids)
-        if f_b is not None and not _comet_step_justified(c_b, k[below], c_cur, k[model], N):
-            return f_b, below, f"{model} not justified over a converged {below}"
-    if i < len(order) - 1:
-        above = order[i + 1]
-        f_a, c_a, _ = _ng_polish_rounds(polished, above, mask,
-                                        _lift_nongrav_state(polished, above), asteroids)
-        if (f_a is not None and _comet_phys_ok(f_a, ng.model(above)["params"])
-                and _comet_step_justified(c_cur, k[model], c_a, k[above], N)):
-            return f_a, above, f"converged {above} justified over {model}"
-    return polished, model, None
-
-
-def polish_nongrav_delivery(fit, verbose=False):
-    """The finished nongrav orbit re-solved, same model and obs, until it stops moving (see
-    NG_POLISH_*); kept only when lower. A radar orbit is left alone (its delivered state is the
-    joint radar solution, whose optical chi2 is not the thing to minimise). When the polish
-    moves the chi2 by more than NONGRAV_BIC_MARGIN, a comet's model choice -- made on the
-    unconverged numbers -- is asked again on converged neighbours. PYROORB_NG_POLISH=0 off.
-    Returns the orbit; the record rides on ``nongrav_discovery["polish"]``."""
-    model = getattr(fit, "nongrav_model", None)
-    if (os.environ.get("PYROORB_NG_POLISH", "1") == "0" or not model or model == "none"
-            or getattr(fit, "_ctx", None) is None):
-        return fit
-    rec = {"model_in": model, "chi2_in": _ng_chi2(fit)}
-    if _radar_input(fit) is not None:
-        rec["skipped"] = "radar orbit"
-        _ng_polish_record(fit, rec)
-        return fit
-    asteroids = getattr(fit, "asteroids", False) or False
-    mask = np.asarray(fit._mask, bool)
-    try:
-        best, c, gain = _ng_polish_rounds(fit, model, mask, _lift_nongrav_state(fit, model),
-                                          asteroids)
-        rec["chi2_rounds"] = c
-        if gain >= NG_POLISH_STILL and best is not None:
-            f_e, c_e = _ng_polish_other_epoch(best, model, mask, asteroids)
-            rec["chi2_other_epoch"] = c_e
-            if f_e is not None and c_e < c:
-                best, c = f_e, c_e
-        if best is None or not c < rec["chi2_in"] - 1e-6:
-            rec["kept"] = False
-            _ng_polish_record(fit, rec)
-            return fit
-        out, out_model = best, model
-        if rec["chi2_in"] - c > NONGRAV_BIC_MARGIN:
-            out, out_model, why = _ng_reselect_comet(fit, best, asteroids)
-            if why:
-                rec["reselected"] = why
-        # deliver with the reported (profile) sigmas, from the converged state: one tight
-        # LM that starts at the minimum
-        out = refine_nongrav(out, out_model, mask=mask, max_nfev=NG_POLISH_NFEV,
-                             revert_if_worse=False, profile_seed=False,
-                             seed_state=_lift_nongrav_state(out, out_model), asteroids=asteroids)
-    except Exception as ex:
-        rec["error"] = f"{type(ex).__name__}: {ex}"
-        _ng_polish_record(fit, rec)
-        return fit
-    for key, val in vars(fit).items():          # the delivered orbit's records ride along
-        if not key.startswith("_") and key not in vars(out):
-            setattr(out, key, val)
-    rec.update(kept=True, model_out=out_model, chi2_out=_ng_chi2(out))
-    _ng_polish_record(out, rec)
-    if verbose:
-        print(f"  polish: {model} chi2 {rec['chi2_in']:.1f} -> {out_model} {rec['chi2_out']:.1f}")
-    return out
-
-
-def _ng_polish_record(f, rec):
-    d = dict(getattr(f, "nongrav_discovery", None) or {})
-    d["polish"] = rec
-    f.nongrav_discovery = d
-
-
-@fit_covariance
-def discover_nongrav_after_field(fit, obscodes, radar_rows=(), auto_nongrav=None,
-                                 verbose=False):
-    """Non-gravitational discovery on a FINISHED fit whose asteroid field is already settled
-    (the perturber screen has run), then the post-discovery tail. Returns ``(fit, model)``.
-
-    The order is the rule: a perturber is known physics with a known mass and no free
-    parameter, so the field is settled first and a nongrav model must then earn its place
-    in it -- never the reverse, where A1/A2 can absorb an unmodelled encounter and the
-    screen, skipping a nongrav fit, never sees it. Every surface that screens perturbers
-    (the public fit_orbit, the CLI, the web fit) discovers through here, so they deliver the
-    same orbit.
-
-    The same two systems as _finalize, under the same switches (`auto_nongrav`, else
-    PYROORB_AUTO_COMET_NONGRAV / PYROORB_AUTO_NONGRAV): the comet path runs first and wins
-    the overlap; a comet path that triggers but declines leaves the asteroid path its chance.
-    A planetocentric orbit is never given one. The discovery record lands on the delivered
-    orbit as ``nongrav_discovery``, as _finalize does."""
-    if getattr(fit, "center", None) is not None:
-        return fit, getattr(fit, "nongrav_model", None)
-    do_comet = (auto_nongrav if auto_nongrav is not None
-                else os.environ.get("PYROORB_AUTO_COMET_NONGRAV", "1") != "0")
-    do_auto = (auto_nongrav if auto_nongrav is not None
-               else os.environ.get("PYROORB_AUTO_NONGRAV", "1") != "0")
-    model, found, record = None, fit, {}
-    if do_comet:
-        try:
-            f_c, cinfo = discover_comet_nongrav(fit, verbose=verbose)
-            record["comet"] = cinfo
-            if cinfo.get("applied"):
-                model, found = cinfo["model"], f_c
-        except Exception as ex:
-            if verbose:
-                print(f"  discover_comet_nongrav skipped: {type(ex).__name__}: {ex}")
-    if model is None and do_auto:
-        try:
-            f_a, ainfo = discover_nongrav(fit, verbose=verbose)
-            record["asteroid"] = ainfo
-            if ainfo.get("applied"):
-                model, found = ainfo["model"], f_a
-        except Exception as ex:
-            if verbose:
-                print(f"  discover_nongrav skipped: {type(ex).__name__}: {ex}")
-    if model is None:
-        if record:
-            fit.nongrav_discovery = record
-        return fit, getattr(fit, "nongrav_model", None)
-    found.nongrav_discovery = record
-    found, model = post_discovery_tail(found, obscodes, radar_rows, verbose=verbose)
-    found = polish_nongrav_delivery(found, verbose=verbose)
-    return found, getattr(found, "nongrav_model", None)
+def _carry_records(src, dst):
+    """The delivered orbit's public records (discovery, radar, perturber screen ...) on `dst`."""
+    for key, val in vars(src).items():
+        if not key.startswith("_") and key not in vars(dst):
+            setattr(dst, key, val)
+    return dst
 
 
 def _radar_input(fit):
@@ -5624,6 +2672,10 @@ def refine_perturbers(fit, max_iter=6, verbose=False, mode="auto"):
         return done(fit, skipped="no extra-perturber kernel")
     if getattr(fit, "nongrav_model", None):
         return done(fit, skipped="non-gravitational model")
+    if fit.center is not None:
+        # no asteroid matters to a satellite; the screen would fit what the model really lacks
+        # (the planet's large moons and oblateness) with one
+        return done(fit, skipped="orbit about a planet")
     sp = self_perturber_name(fit=fit)
     if sp is not None and not _self_excluding(ctx["backend"]):
         return done(fit, skipped=f"({sp}) is a perturber its backend cannot exclude")
@@ -5952,8 +3004,7 @@ def _build_evaluator_at(geom, obs, epoch_tdb):
                    predict_jac_fn=geom["jac_fn"], obscodes=geom["obscodes"])
     ctx = {"ev": ev, "obs": obs, "epoch_tdb": epoch_tdb, "times_tdb": geom["times_tdb"],
            "Robs": geom["Robs"], "backend": backend, "fit_base": fit_base,
-           "backend_name": geom["backend_name"],
-           "sigma_ra": geom["sigma_ra"], "sigma_dec": geom["sigma_dec"]}
+           "backend_name": geom["backend_name"]}
     return ev, ctx
 
 
@@ -6106,7 +3157,7 @@ def _rescue_single_night_poison(best, obs, obscodes, desig, meta, force, verbose
     n_exc = best.n_excluded()
     if n_exc < 2:
         return best                                  # the user's floor: >=2 rejects to bother at all
-    # A DEGENERATE MAIN-BELT IDENT fit (two designations forced together -> garbage rms on a q>=1.3
+    # A DEGENERATE MAIN-BELT IDENT fit (two designations forced together -> garbage rms on a q>=IDENT_FAR_MIN_Q
     # body) is a settled non-match, already short-circuited past the recovery cascade in fit_orbit.
     # Re-fitting from scratch without the single-night oppositions only re-confirms the non-fit at the
     # cost of a full recursive fit_orbit -- skip it. Same gate, same function (the anchor q it
@@ -6393,7 +3444,7 @@ def _fit_from_mpc_seed(obs, obscodes, desig, meta, verbose, seed_info):
     nong = None
     if comet_A:
         import pyroorb.nongrav as _ng
-        A = [float(comet_A.get(ax, 0.0)) for ax in _ng.A_AXES]
+        A = _ng.vector_of(comet_A)
         if all(np.isfinite(A)) and any(A):
             nong = (A, _ng.COMET_GR)
     sm = _seeded_midarc_evaluator(obs, obscodes, seed, mpc_epoch, nongrav=nong)
@@ -6465,59 +3516,6 @@ def fit_under_known_nongrav(obs, obscodes, ref_fit, desig="object", meta=None):
     f.nongrav_params = dict(ref_fit.nongrav_params)
     f.nongrav_sigmas = dict(getattr(ref_fit, "nongrav_sigmas", None) or {})
     return f
-
-
-def _fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center):
-    """Planetocentric 'told-the-center' fit. Seed from the planet-hinted IOD
-    (planetocentric.planet_hinted_seed -- topocentric range pinned to the planet's), anchor at the
-    mid-arc epoch, then run the SAME LM + drop/reclaim rejection as _fit_from_mpc_seed. The
-    heliocentric N-body fit is unchanged; the converged state is reported planetocentrically by
-    planetocentric.report(). Returns a FittedOrbit."""
-    import pyroorb.planetocentric as _pc
-    planet = _pc.resolve_planet(center)
-    _ts = _stime.perf_counter()
-    geom = _observer_geometry(obs, obscodes)
-    backend = geom["backend"]
-    # Anchor the osculating epoch at the middle of the arc (find_orb's "epoch within the arc").
-    times_tdb = np.asarray(geom["times_tdb"], float)
-    epoch_tdb = 0.5 * (float(times_tdb.min()) + float(times_tdb.max()))
-    ev, ctx = _build_evaluator_at(geom, obs, epoch_tdb)
-    mask = np.ones(len(obs), dtype=bool)                # start with the whole arc included
-    # MULTI-START over the planetocentric SPEED (as a multiple of the local circular speed). This
-    # is the basin-determining knob -- angles-only cannot pin the speed, and the wrong speed drops
-    # the LM into a spurious high-eccentricity minimum -- so sweep it and keep the best-fitting
-    # orbit (find_orb-style: search the under-determined quantity, don't trust one seed). The raw
-    # secant speed (scale=None) is included as one more start.
-    speed_scales = [None, 0.6, 0.75, 0.9, 1.0, 1.1, 1.25, 1.4]
-    best = None
-    for ss in speed_scales:
-        try:
-            seed, seed_epoch = _pc.planet_hinted_seed(obs, geom, planet, speed_scale=ss)
-            if abs(seed_epoch - epoch_tdb) > 1e-9:
-                base = backend.build_base_sim(seed_epoch)
-                seed = np.asarray(backend.predict_state(base, seed_epoch, seed, epoch_tdb), float)
-            if not np.all(np.isfinite(seed)):
-                continue
-            st, cand_result = ev.fit(seed, mask)
-            r = ev.rms_arcsec(st, mask)
-            if np.isfinite(r) and (best is None or r < best[0]):
-                best = (r, st, cand_result, ss)
-        except Exception as ex:
-            if verbose:
-                print(f"  planet-seed speed x{ss} failed: {type(ex).__name__}: {ex}")
-    if best is None:
-        raise RuntimeError("planet-hinted seed produced no viable fit")
-    _stadd("iod", _ts)                                  # accounted under the seed/IOD stage
-    state, result = best[1], best[2]
-    if verbose:
-        print(f"planet-seed ({planet}): mid-arc epoch JD {epoch_tdb:.1f}, best of "
-              f"{len(speed_scales)} speed starts -> fit rms {best[0]:.3f}\" (speed x{best[3]}) "
-              f"over {len(obs)} obs")
-    history = [_hsnap({"stage": "planet-seed", "n_obs": int(mask.sum()),
-                       "rms": best[0], "score": ev.rms_norm(state, mask)}, state, mask)]
-    state, result = _reject_settle(ev, state, mask, result, history)
-    ctx.update(desig=desig, meta=meta, seed_d=0.0, method="planet:" + planet)
-    return _build_orbit(ctx, state, mask, result, history)
 
 
 def _arm_ident_shortcircuit(ev, obs, meta):
@@ -6726,7 +3724,7 @@ def _attr_low_q_inconclusive(q_anchor, obs, mask):
     requested designation excluded AND the anchor is NOT confirmed main-belt/outer -- q below
     IDENT_FAR_MIN_Q or undetermined, the conservative reading), else None (the fast verdict
     stands). See the caller for the science; the asymmetry is deliberate: clipping is only
-    trustworthy where the anchor's back-prediction is (q >= 1.3), while ATTACHING is its own
+    trustworthy where the anchor's back-prediction is (q >= IDENT_FAR_MIN_Q), while ATTACHING is its own
     proof at any q (the foreign obs actually fit)."""
     clipped = _attr_fully_clipped(obs, mask)
     if clipped is None:
@@ -7311,7 +4309,7 @@ def _prefer_bound_ecc(fit, verbose=False):
         best = min(cands, key=lambda c: _block(c)["bound_chi2"])
         dchi2 = (_block(best)["bound_chi2"] - chi2_free_S) / evidence_scale
         damaged, evid = hyperbolic.block_damaged(dchi2, scale_dof)
-        refused, dbic = hyperbolic.block_refused(dchi2, W.n_eff, NONGRAV_BIC_MARGIN, scale_dof)
+        refused, dbic = hyperbolic.block_refused(dchi2, W.n_eff, ngdiscover.NONGRAV_BIC_MARGIN, scale_dof)
         shown = hyperbolic.reported_evidence(evid) if evid is not None else None
         return best, {"damaged": bool(damaged), "dchi2_block": float(dchi2),
                       # ...as the one-dof chi2 its tail probability names when the scale was estimated
@@ -7461,9 +4459,10 @@ class FittedOrbit:
     force_model : str
         The dynamical model the fit used, e.g. ``"ASSIST(DE440+GR)"``.
     nongrav_model : str or None
-        The non-gravitational model the fit kept -- ``"comet1"`` / ``"comet2"`` /
-        ``"comet3"`` (Marsden A1, A2, A3), ``"yarkovsky"`` (A2, 1/r^2) or ``"srp"`` -- or None
-        for gravity only.
+        The non-gravitational model the fit kept -- ``"comet1"`` (Marsden A1), ``"comet_a2"`` (A2),
+        ``"comet2"`` (A1, A2), ``"comet3"`` (A1, A2, A3), ``"comet_dt"`` (those and the perihelion offset
+        DT, in days), ``"yarkovsky"`` (A2, 1/r^2) or
+        ``"srp"`` -- or None for gravity only.
     nongrav_params : dict
         The fitted coefficients, ``{"A1": ..., "A2": ...}``, au/day^2.
     center : str
@@ -7533,9 +4532,8 @@ class FittedOrbit:
         # Advisory (non-blocking) notice that the fitted nongrav coefficients may be non-physical
         # (e.g. A1 implies a sub-rock density) -- surfaced as a UI banner / CLI note, never a veto.
         self.nongrav_warning = meta.get("nongrav_warning")
-        # What the nongrav LM actually DID (refine_nongrav's stall rescue): whether the cold trial
-        # stalled at A = 0 exactly, was cornered, and which axis's profile seed (if any) rescued it.
-        # {} on a gravity orbit or a seeded fit. A coefficient reported as zero is only a finding
+        # What the nongrav LM actually DID (refine_nongrav): the coefficients still at exactly zero,
+        # if any. {} on a gravity orbit. A coefficient reported as zero is only a finding
         # when this says the fit moved.
         self.nongrav_diag = dict(meta.get("nongrav_diag") or {})
         # The auto-discovery record ({"comet": info, "asteroid": info}) _finalize attaches to the
@@ -7554,6 +4552,10 @@ class FittedOrbit:
         field = self.asteroids if isinstance(self.asteroids, frozenset) else frozenset()
         self.extra_perturbers = [dict(e) for e in (meta.get("extra_perturbers") or [])
                                  if int(e.get("number", -1)) in field]
+        # The planet this orbit is about (centering.set_center), and whether the solve was held to it
+        # because the arc alone does not fix the distance (satfit.hold).
+        self.center = None
+        self.center_held = False
         # Set (to '1 Ceres', '4 Vesta', ...) when THIS object is one of the 16 perturbers, so
         # the fit ran with itself excluded from the perturber field (any asteroid perturbers
         # are the other 15) -- it cannot be perturbed by itself. See fit_orbit.
@@ -7575,6 +4577,12 @@ class FittedOrbit:
         G = self._elem_jacobian()
         self._elem_cov_fit = G @ self._state_cov_fit @ G.T
         self._delivered_cache = None
+
+    @property
+    def ephemeris_body(self):
+        """The DE440 body whose ephemeris IS this orbit ("pluto"), else None. Such an orbit was
+        not fitted: it has no uncertainty and no step may refit it (ephembody)."""
+        return _ephembody.body_of((getattr(self, "_ctx", None) or {}).get("backend"))
 
     @property
     def perturbers_all(self):
@@ -7714,8 +4722,8 @@ class FittedOrbit:
         The state covariance keeps only the top-left 6x6 (the state, marginalised over the
         out-gassing); this is the SAME inverse uncut -- the six cartesian state components
         followed by the model's free A coefficients in fit order. The LM carries those
-        coefficients in `nongrav.MODELS[model]["scale"]` units, so their rows and columns
-        are lifted back into au/day^2 here -- the units `nongrav_params` reports. The
+        coefficients in `nongrav.scales(model)` units, so their rows and columns
+        are lifted back into au/day^2 (days for DT) here -- the units `nongrav_params` reports. The
         displayed coefficient sigmas (`rational_nongrav_sigmas`) are this matrix's diagonal
         wherever chi^2 is quadratic in the coefficient.
 
@@ -7738,7 +4746,7 @@ class FittedOrbit:
         names += [ng.A_AXES[a] for a in ng.free_indices(model)][:k]
         # scaled -> physical: one factor per row AND per column
         f = np.ones(npar)
-        f[6:6 + k] = spec["scale"]
+        f[6:6 + k] = ng.scales(model)[:k]
         return (cov * np.outer(f, f))[:6 + k, :6 + k], names
 
     def _elem_jacobian(self):
@@ -7970,11 +4978,10 @@ class FittedOrbit:
         if len(sub) < 3:
             return _remember(rangescan.failed(f"only {len(sub)} observations are included",
                                               n_obs=len(sub)))
-        # The fit's OWN weights where they are available (ctx sigma_ra/sigma_dec are
+        # The fit's OWN weights where they are available (the evaluator's sigmas are
         # positionally aligned with _obs), else the per-record rule -- the same choice
         # sr_uncertainty makes, for the same reason: the profile's chi2 has to be the fit's.
-        ctxd = ctx if isinstance(ctx, dict) else {}
-        sra, sdec = ctxd.get("sigma_ra"), ctxd.get("sigma_dec")
+        sra, sdec = reported_sigmas(ctx)
         if sra is not None and sdec is not None and len(sra) == len(mask) == len(sdec):
             sig = np.column_stack([np.asarray(sra, float)[mask], np.asarray(sdec, float)[mask]])
         else:
@@ -8085,9 +5092,9 @@ class FittedOrbit:
                 [o["jd_utc"] for o in sub], [o["obscode"] for o in sub], _os.load_obscodes())))
             t0 = Time(times[0], format="jd", scale="utc").tdb.jd
             # SR accepts a trial on the SIGMA-weighted rms, so hand it the weights the fit
-            # itself used (ctx sigma_ra/sigma_dec are positionally aligned with self._obs);
+            # itself used (the evaluator's sigmas are positionally aligned with self._obs);
             # if that alignment is ever broken, fall back to the per-record rule.
-            sra, sdec = ctx.get("sigma_ra"), ctx.get("sigma_dec")
+            sra, sdec = reported_sigmas(ctx)
             if sra is not None and sdec is not None and len(sra) == len(mask) == len(sdec):
                 sigmas = np.column_stack([np.asarray(sra, float)[mask],
                                           np.asarray(sdec, float)[mask]])
@@ -8325,7 +5332,7 @@ class FittedOrbit:
             return {}
         try:
             free_idx = ng.free_indices(model)
-            scale = ng.model(model)["scale"]
+            scale = ng.scales(model)
             full = np.asarray(self._param_inverse(), float)
             unit = np.asarray(self._fit_param_inverse(), float) / self._fit_variance_scale()
         except Exception:
@@ -8337,7 +5344,7 @@ class FittedOrbit:
             var, var_unit = float(full[6 + j, 6 + j]), float(unit[6 + j, 6 + j])
             if not (math.isfinite(var) and math.isfinite(var_unit) and var > 0.0 and var_unit > 0.0):
                 continue
-            out[ng.A_AXES[axis]] = (math.sqrt(var) * scale, max(1.0, var / var_unit))
+            out[ng.A_AXES[axis]] = (math.sqrt(var) * scale[j], max(1.0, var / var_unit))
         return out
 
     def _compute_rational_sigmas(self):
@@ -8386,7 +5393,8 @@ class FittedOrbit:
                 or not hasattr(ctx.get("backend"), "predict_radec_jac_ng")):
             return _keep(_fallback())
         try:
-            spec = ng.model(self.nongrav_model); gr = spec["gr"]; scale = spec["scale"]
+            spec = ng.model(self.nongrav_model); gr = spec["gr"]
+            scale = ng.scales(self.nongrav_model)
             free_idx = ng.free_indices(self.nongrav_model)
             ev = ctx["ev"]; backend = ctx["backend"]; t0 = ctx["epoch_tdb"]
             idx = np.flatnonzero(self._mask)
@@ -8394,15 +5402,13 @@ class FittedOrbit:
             ra = ev.ra[idx]; dec = ev.dec[idx]; cosd = ev.cosd[idx]
             sra = ev.fit_sig_ra[idx]; sdec = ev.fit_sig_dec[idx]
             state6 = np.asarray(self._state, float)[:6]
-            A_phys = [0.0, 0.0, 0.0]
-            for ax in range(3):
-                A_phys[ax] = float(self.nongrav_params.get(ng.A_AXES[ax], 0.0))
+            A_phys = (ng.vector_of(self.nongrav_params) + [0.0])[:4 if 3 in free_idx else 3]
             # chi2 at the solution (obs-only, same weighting/clamp as the profile helper)
             pred, _ = backend.predict_radec_jac_ng(t0, state6, A_phys, [], gr, tt, Rs, hA=np.empty(0))
             d = ((pred[:, 0] - ra + 180) % 360 - 180) * cosd
             r0 = _clamp(np.column_stack([d*3600.0/sra, (pred[:, 1]-dec)*3600.0/sdec]).ravel())
             chi2_min = float(np.sum(r0**2))
-            start = [float(lin.get(ng.A_AXES[a], scale)) for a in free_idx]
+            start = [float(lin.get(ng.A_AXES[a], u)) for a, u in zip(free_idx, scale)]
             rise = [float(cov.get(ng.A_AXES[a], (None, 1.0))[1]) for a in free_idx]
             prof = _profile_nongrav_sigmas(backend, t0, state6, A_phys, free_idx, gr, scale,
                                            tt, Rs, ra, dec, cosd, sra, sdec, chi2_min,
@@ -8525,8 +5531,7 @@ class FittedOrbit:
                     # zero and cannot overshoot.
                     f, needs_seed = None, True
                     if not skip_plain:
-                        f = refine_nongrav(self, model, mask=sub, revert_if_worse=False,
-                                           profile_seed=False, profile_sigmas=False)
+                        f = refine_nongrav(self, model, mask=sub, revert_if_worse=False, profile_sigmas=False)
                         retry_z, dead_z = _jackknife_unexplained_zeros(f, model, axes)
                         needs_seed = bool(f.rms_normalized() > reject_rn or retry_z)
                         strikes = strikes + 1 if needs_seed else 0

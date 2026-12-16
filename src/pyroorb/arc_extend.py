@@ -31,6 +31,7 @@ or the Veres-2017 lookup, supplied by weights.py); the flat SIGMA_ARCSEC is only
 fallback when a caller hands the Evaluator no sigmas at all.
 """
 import contextvars as _contextvars
+import copy as _copy
 import functools as _functools
 import hashlib as _hashlib
 import os as _os
@@ -255,6 +256,21 @@ HUGE_ARC_FIT_OBS = 4000   # ...to this many, spread evenly across oppositions
 LINK_MANY_APPS = 8        # >this many apparitions: skip wholesale activation, use the linker
 
 
+def reported_sigmas(ctx):
+    """``(sigma_ra, sigma_dec)`` a fit's residuals are reported and rejected under: the
+    evaluator's own arrays, or ``(None, None)`` for a ctx without an evaluator.
+
+    The ONE place they are read from a ctx. They are corrected in place during a fit (an
+    over-confident station is widened, a linked apparition relaxed and restored), and a ctx
+    that kept its own reference went stale whenever an evaluator was given new arrays: a web
+    session restored from a finished fit then normalised every re-solve by the uncorrected
+    values (2016 GW221 read 0.80 for the orbit its first fit showed at 0.64)."""
+    ev = ctx.get("ev") if isinstance(ctx, dict) else None
+    if ev is None:
+        return None, None
+    return ev.sig_ra, ev.sig_dec
+
+
 class Evaluator:
     """Holds the full observation set and provides residuals / subset fits, all
     using the single-sweep batch propagator so each call costs ~one integration.
@@ -302,6 +318,33 @@ class Evaluator:
         # values here so restore_link_relaxation() can undo it EXACTLY before the nongrav refit.
         self._link_saved = None          # (sig_ra, sig_dec, fit_sig_ra, fit_sig_dec) pre-relax copies
         self._link_relaxed_mask = None   # bool[n]: which obs are currently link-relaxed
+        # Optional linear prior on the 6-state, an (A, b) pair of k rows: A @ state - b joins the
+        # weighted residuals of every fit / evaluate / step, after the observation rows. Set only
+        # by the satellite fit (satfit.py) on an arc that cannot tell how far in front of or
+        # behind its planet the object is; None everywhere else.
+        self.prior = None
+
+    # The single-slot memos of the last sweeps: never part of a copy.
+    _MEMO = ("_resid_key", "_resid_val", "_sub_key", "_sub_val")
+
+    def __deepcopy__(self, memo):
+        """An evaluator that shares nothing it can change with this one: every attribute is
+        deep-copied (so one added later is carried without being named here), the sweep
+        memos are dropped, and whatever the caller put in ``memo`` -- the force backend, a
+        base sim of the copy's own -- is used as given (fit_object.private_ctx)."""
+        new = _copy.copy(self)
+        memo[id(self)] = new
+        for name, value in vars(self).items():
+            setattr(new, name, None if name in self._MEMO else _copy.deepcopy(value, memo))
+        return new
+
+    def _with_prior(self, resid, jac=None):
+        """``(resid, jac)`` with the prior's rows appended; both unchanged without a prior."""
+        if self.prior is None:
+            return resid, jac
+        A, b = self.prior
+        return (lambda p: np.concatenate([resid(p), A @ p - b]),
+                None if jac is None else (lambda p: np.vstack([jac(p), A])))
 
     def _predict_with_ng(self, state, tt, Rs):
         """Backend prediction, transparently adding the non-gravitational acceleration
@@ -545,6 +588,7 @@ class Evaluator:
             def jac(state):
                 _, J = _compute(state)            # J: (m,2,6) d(ra,dec)/d(state0)
                 return _radec_jac(J, cosd, sra, sdec)         # row order matches resid; diverged obs → no gradient
+            resid, jac = self._with_prior(resid, jac)
             if polish:
                 return self._polish_solve(resid, seed, tol, max_nfev, jac=jac)
             result = least_squares(resid, seed, jac=jac, method="lm",
@@ -555,6 +599,7 @@ class Evaluator:
         def resid(state):
             pred = self._predict(self.base_sim, self.t0, state, tt, Rs)
             return _clamp(_radec_resid(pred, ra, dec, cosd, sra, sdec))
+        resid, _ = self._with_prior(resid)
         if polish:
             return self._polish_solve(resid, seed, tol, max_nfev, jac=None)
         result = least_squares(resid, seed, method="lm",
@@ -670,6 +715,9 @@ class Evaluator:
                 h = 1e-7 * max(1.0, abs(state[k]))
                 sp = state.copy(); sp[k] += h
                 jac[:, k] = (_fun(sp) - fun) / h
+        if self.prior is not None:
+            A, b = self.prior
+            fun, jac = np.concatenate([fun, A @ state - b]), np.vstack([jac, A])
         return SimpleNamespace(x=state, fun=fun, jac=jac, success=True,
                                status=4, nfev=1, cost=0.5*float(np.dot(fun, fun)))
 
@@ -711,6 +759,8 @@ class Evaluator:
         def _ssq(p):
             pred = self._predict(self.base_sim, self.t0, p, tt, Rs)
             r = _clamp(_radec_resid(pred, ra, dec, cosd, sra, sdec))
+            if self.prior is not None:
+                r = np.concatenate([r, self.prior[0] @ p - self.prior[1]])
             return float(np.dot(r, r))
 
         eye = np.eye(len(seed))
@@ -1911,7 +1961,7 @@ def _bridge_opposition(ev, state, mask, nb, verbose):
         # (q >= IDENT_FAR_MIN_Q) never needs the expensive Tier-2 multi-revolution bridge -- a
         # genuine such match links through the cheap swarm below; Tier-2 would only grind a non-match
         # to the pair_timeout (and re-run it from every recovery re-anchor). Skip Tier-2 and leave
-        # `nb` unlinked. NEO/Mars-crosser anchors (q < 1.3) and <= 2-night anchors keep full
+        # `nb` unlinked. NEO/Mars-crosser anchors (q < IDENT_FAR_MIN_Q) and <= 2-night anchors keep full
         # Tier-2 diligence.
         skip_far = _ident_far_bridge_skip(ev, state, mask)
         if off <= LINK_MULTIREV:
@@ -2225,6 +2275,16 @@ def attempt_extensions(ev, seed, init_mask, verbose=False, activate=True):
                 # hyperbola (2002 TD301: a 26-obs / 1.08-d / 2-night tracklet -> e=1e5 dropping
                 # 14/26). Keep all the obs: leave best_state/best_mask as the bounded full-arc seed.
                 a_cl, e_cl, _q_cl = quick_aeq(st_clean)
+                if a_cl <= 0 or e_cl >= 1.0:
+                    # That solve started from the orbit the contaminant bent (hundreds of arcsec
+                    # off), so where it lands says little: ask again from the seed itself before
+                    # reading "unbound" as under-determination. (2015 KR274 = 2025 PY146: 834"
+                    # seed, e = 79 from the bent orbit, a bound 0.07" orbit from the seed.)
+                    st_seed, _ = ev.fit(seed, clean_mask, max_nfev=EXTEND_MAX_NFEV)
+                    a_sd, e_sd, _q_sd = quick_aeq(st_seed)
+                    if (a_sd > 0 and e_sd < 1.0 and ev.rms_arcsec(st_seed, clean_mask)
+                            < seed_rms * SEED_SHARP):
+                        st_clean, a_cl, e_cl = st_seed, a_sd, e_sd
                 if a_cl <= 0 or e_cl >= 1.0:
                     rejoined = True                       # under-determination, not contamination
                     if verbose:

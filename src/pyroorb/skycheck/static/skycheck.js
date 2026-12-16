@@ -38,6 +38,7 @@
   function kindText(o) {
     if (o.variants) return `NEOCP (${o.in_field}/${o.variants} variants, spread ${num(o.spread, 0)}")`;
     if (o.kind === "asteroid" && o.U != null) return `asteroid U=${o.U}`;
+    if (o.orbit_uncertain) return `${o.kind}, orbit uncertain`;
     return o.kind;
   }
 

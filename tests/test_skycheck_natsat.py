@@ -129,6 +129,43 @@ def test_satellites_are_checked_unless_declined():
         assert inspect.signature(f).parameters["satellites"].default is True
 
 
+SHORT_ARC = ("    SK23S360 K25BL 2460533.83283 193.14338 348.02244 164.42842 0.2764258 "
+             "0.1087330 06 16.78     63     9 Ale MPC186640 K238F-K23AH  0.12 M-v 3El")
+
+
+def test_a_short_arc_orbit_is_trusted_only_near_its_observations():
+    long_arc, short = natsat.parse_line(HIMALIA), natsat.parse_line(SHORT_ARC)
+    assert natsat.trusted_span(long_arc) == (-math.inf, math.inf)
+    assert 1200 < natsat.period_days(short) < 1300 and short["arc_days"] == 63
+    lo, hi = natsat.trusted_span(short)
+    first, last = short["first"], short["last"]                    # 2023 Aug. 15, Oct. 17
+    assert (first, last) == (2460171.5, 2460234.5)
+    assert (lo, hi) == (first - 63.0, last + 63.0)
+    assert natsat.trusted_span(dict(short, first=None)) == (math.inf, -math.inf)
+
+
+def test_an_uncertain_satellite_is_listed_but_never_the_identification(monkeypatch, tmp_path):
+    skycheck, himalia = _cached_elements(monkeypatch, tmp_path)
+    t0 = 2461150.30
+    recs = []
+    for t in (t0, t0 + 0.02, t0 + 0.04):
+        ra, dec = _truth_radec(himalia, t, "F51")
+        recs.append({"jd_utc": t, "ra_deg": ra, "dec_deg": dec, "obscode": "F51",
+                     "designation": "trk1"})
+    monkeypatch.setattr(natsat, "trusted_span", lambda sat: (t0 - 500.0, t0 - 100.0))
+    res = skycheck.identify(recs, refresh=False)[0]
+    assert res.identification is None and not res.ambiguous
+    best = res.candidates[0]
+    assert best["designation"] == "Jupiter 6" and best["orbit_uncertain"] and not best["match"]
+    assert best["mean_offset"] < 0.05 and "orbit uncertain" in res.table()
+    ra, dec = _truth_radec(himalia, t0, "G96")
+    field = skycheck.check_field(ra, dec, t0, radius_arcmin=5, obscode="G96", refresh=False)
+    assert field.objects[0]["orbit_uncertain"] and "orbit uncertain" in field.table()
+    monkeypatch.setattr(natsat, "trusted_span", lambda sat: (t0 - 500.0, t0 + 100.0))
+    monkeypatch.setattr(natsat, "_CACHE", {})
+    assert skycheck.identify(recs, refresh=False)[0].identification == "Jupiter 6"
+
+
 def test_every_listed_form_has_a_readable_designation():
     assert natsat.designation(natsat.parse_line(HIMALIA)) == "Jupiter 6"
     assert natsat.designation(natsat.parse_line(PROVISIONAL)) == "S/2021 N 1"

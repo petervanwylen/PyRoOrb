@@ -31,15 +31,20 @@ from pyroorb import guards  # noqa: E402
 from pyroorb.web import capacity  # noqa: E402
 import pyroorb.deadline as _deadline  # noqa: E402  (cooperative stop of a running ITF search)
 from pyroorb.itf.obs80_fields import obs_unique_id  # noqa: E402
+from pyroorb.itf.linkage import result_trksubs  # noqa: E402
+from pyroorb.itf.tracknames import accept_printed_names, name_tracklets  # noqa: E402
 from pyroorb.itf.verdict import SearchVerdict  # noqa: E402
 from pyroorb import obs_sources  # noqa: E402
 from pyroorb import datadirs  # noqa: E402  (where download caches live)
 import pyroorb.fit_object as fo  # noqa: E402
+from pyroorb import ngdiscover
 from pyroorb import arc_extend  # noqa: E402  (teaching-mode snapshot flag lives here)
 from pyroorb import ident_check  # noqa: E402  (systematic-misfit flag for the O-C pane)
 from pyroorb import delivered  # noqa: E402  (a re-solve keeps the automatic fit's rejection rate)
 from pyroorb import constraint  # noqa: E402  (essentially-unconstrained-orbit heads-up banner)
 from pyroorb import obs80  # noqa: E402  (synthesize MPC 80-col lines for the astrometry view)
+from pyroorb import packing  # noqa: E402  (satellite designations in the object box)
+from pyroorb import yarkovsky  # noqa: E402  (the name of an A2 too strong for its size)
 from pyroorb import presentation  # noqa: E402  (element table + scalar coercion shared with the CLI)
 from pyroorb.web import fitcache  # noqa: E402  (resolve a pasted fit's obs by its export key, for add-to-fit)
 import pyroorb.nongrav as _ngm  # noqa: E402  (SRP1AU / the AMR find_orb reports)
@@ -388,7 +393,8 @@ def _stage_snapshots(fit):
     ctx = getattr(fit, "_ctx", None)
     if not ctx or "ev" not in ctx:
         return []
-    ev, sra, sdec = ctx["ev"], ctx["sigma_ra"], ctx["sigma_dec"]
+    ev = ctx["ev"]
+    sra, sdec = ev.sig_ra, ev.sig_dec
     out = []
     for h in (fit.history or []):
         st, mk = h.get("_state"), h.get("_mask")
@@ -412,6 +418,10 @@ def _stage_snapshots(fit):
     return out
 
 
+#: What an orbit can be asked to be about (set_center; the page's "orbit about" menu).
+CENTERS = ("auto", "sun", "jupiter", "saturn", "uranus", "neptune")
+
+
 def _planetocentric_block(fit):
     """When the object is a natural satellite (``fit.center`` set -- by ``--center`` or by the
     on-by-default auto-detect), the OSCULATING PLANETOCENTRIC orbit about its planet: element rows
@@ -429,14 +439,20 @@ def _planetocentric_block(fit):
         for k in ELEM_NAMES:
             as_dict[k] = _safe(elem.get(k))
             as_dict[f"{k} sigma"] = _safe(sig.get(k))
+        hill = pc.hill_radius_au(center, fit.epoch_tdb)
         return {
             "center": center,
             "center_label": center.capitalize(),
+            "orbit3d": _orbit_path({**elem, "epoch": fit.epoch_tdb}, n=360),
+            "hill_au": _safe(hill),
             "class": pc.classify(elem),
             "bound": bool(elem["bound"]),
             "range_au": _safe(elem["planetocentric_range_au"]),
             "frame": f"J2000 ecliptic ({center.capitalize()} system barycentre)",
             "validated": pc.is_validated(center),
+            # the arc alone does not fix the distance from the planet: the solve holds it
+            "held": bool(fit.center_held),
+            "hill_fraction": _safe(elem["planetocentric_range_au"] / hill),
             "elements": presentation.element_rows(as_dict),
         }
     except Exception:
@@ -567,6 +583,8 @@ def serialise_fit(fit):
     de = d if disp is fit else disp.as_dict()
 
     elements = presentation.element_rows(de)
+    if fit.ephemeris_body:                   # not fitted: no sigma to show, not a zero one
+        elements = [{**r, "sigma": None} for r in elements]
     planetocentric = _planetocentric_block(fit)
 
     # Per-obs residuals, enriched with the sky position + magnitude the engine
@@ -647,6 +665,9 @@ def serialise_fit(fit):
         "G": _safe(d["G"]), "n_mags": d["n_mags"], "frame": d["frame"],
     }
     orbit3d = _orbit_path(de)
+    if planetocentric:            # hazard and heliocentric classes say nothing about a satellite
+        physical.update({"class": planetocentric["class"], "pha": None, "moid_earth_au": None,
+                         "tisserand_jupiter": None, "U": None})
 
     # A non-physical solution (undefined elements, or a and e on opposite sides of e = 1) means
     # the fit didn't converge -- still show the residuals + trace, but warn that the orbit is
@@ -681,6 +702,10 @@ def serialise_fit(fit):
         warning = ("No orbit fits these observations. " + cause + " The residuals and stage "
                    "trace are shown; the elements and the 3D view are not meaningful. Check the "
                    "per-night residuals, or add observations.")
+
+    # an ephemeris body (Pluto) was not fitted: say whose orbit and residuals these are
+    if warning is None and fit.ephemeris_body:
+        warning = guards.PLUTO_NOTE
 
     # Residual-systematics flag: an apparition whose nights trend, or mostly sit
     # coherently off the orbit, under an otherwise clean overall rms
@@ -743,6 +768,7 @@ def serialise_fit(fit):
             row["value"] = None
             row["sigma"] = None
         if planetocentric:            # the same undetermined orbit, expressed about a planet
+            planetocentric["orbit3d"] = None
             for row in planetocentric.get("elements", []):
                 row["range"] = None
                 row["value"] = None
@@ -801,6 +827,7 @@ def serialise_fit(fit):
         "mp_names": _mp_names(fit.linked_designations()),
         "other_designations": d.get("other_designations", []),
         "force_model": d["force_model"],
+        "ephemeris_body": fit.ephemeris_body,
         "iod_method": getattr(fit, "iod_method", "?"),
         "summary": {
             "rms_residual": _safe(d["rms_residual"]),
@@ -815,6 +842,9 @@ def serialise_fit(fit):
         # their 1-sigma, or model=None for a pure-gravity fit. Drives the nongrav panel.
         "nongrav": {
             "model": d.get("nongrav_model"),
+            # what to call it when the model's own name would claim too much (yarkovsky.label)
+            "label": yarkovsky.label(d.get("nongrav_model"), d.get("nongrav_params"),
+                                     fit.absolute_magnitude()[0], fit.nongrav_discovery),
             "params": {k: _safe(v) for k, v in (d.get("nongrav_params") or {}).items()},
             "sigmas": {k: _safe(v) for k, v in (d.get("nongrav_sigmas") or {}).items()},
             # advisory (non-blocking) note when the fitted coefficients may be non-physical
@@ -850,6 +880,8 @@ def serialise_fit(fit):
         # object was auto-detected (or --center'd) as a satellite; drives the UI badge + the
         # heliocentric<->planetocentric element toggle.
         "planetocentric": planetocentric,
+        # What the user asked the orbit to be about: "auto", "sun" or a planet (set_center).
+        "center_request": ((fit._ctx or {}).get("meta") or {}).get("center_request") or "auto",
         "residuals": residuals,
         "observatories": observatories,
         "history": [{
@@ -1093,17 +1125,19 @@ def _store_session(fit, grav_pure=None):
 
 # Non-gravitational models the UI offers (value -> human label). 'none' is the
 # gravity baseline; the rest map to fit_object/nongrav model keys. Labels and order
-# mirror find_orb's force-model menu (efindorb.txt text 2060), minus the two entries
-# we don't implement: the comet (A1,A2,A3,DT) time-lag and Delta-V.
+# mirror find_orb's force-model menu (efindorb.txt text 2060), minus the one entry
+# we don't implement: Delta-V.
 NONGRAV_MODELS = [
     {"value": "none", "label": "No non-gravs (gravity only)"},
     {"value": "srp", "label": "Solar radiation pressure (radial, 1/r^2)"},
     {"value": "srp2", "label": "1/r² model, A1+A2 (SRP + Yarkovsky-type)"},
     {"value": "srp3", "label": "1/r² model, A1+A2+A3 (SRP + Yarkovsky-type + normal)"},
     {"value": "comet1", "label": "Comet model (A1, radial only)"},
+    {"value": "comet_a2", "label": "Comet model (A2, transverse only)"},
     {"value": "comet2", "label": "Comet model (A1 and A2)"},
     {"value": "comet3", "label": "Comet model (A1, A2, A3)"},
-    {"value": "yarkovsky", "label": "Yarkovsky (A2-only)"},
+    {"value": "comet_dt", "label": "Comet model (A1, A2, A3, perihelion offset DT)"},
+    {"value": "yarkovsky", "label": "Transverse force, 1/r² (A2 only; Yarkovsky)"},
 ]
 
 # Orbital elements the constraints panel can hold fixed (find_orb limited_orbit), with
@@ -1208,6 +1242,10 @@ def _apply_interactive(s, sid, mask_list, single=False):
     mask, err = _client_mask(base, mask_list)
     if err is not None:
         return err
+    if base.center_held and (model != "none" or constraints):
+        return {"ok": False, "error": f"this arc is too short: its orbit is held to "
+                                      f"{base.center.capitalize()}, so no other terms can be "
+                                      f"solved or fixed"}
     try:
         if model != "none":
             import pyroorb.nongrav as _ng
@@ -1219,12 +1257,12 @@ def _apply_interactive(s, sid, mask_list, single=False):
             if err_n is not None:
                 return err_n
             # DETERMINISM: re-seed from THIS model's own last-converged orbit (cached on the session)
-            # rather than the profile-seed grid, so re-selecting a model always REPRODUCES its good fit
+            # rather than from zero, so re-selecting a model always REPRODUCES its good fit
             # -- find_orb's behaviour, and immune to whatever the intervening play did to the gravity
             # baseline or shared fit state (the reported "come back to srp and it's worse / loose ±").
             # The seed still gets fully polished on the CURRENT obs mask, so it adapts to obs edits; it
             # just can't fall into a different local minimum. The FIRST fit of a model (no cache yet)
-            # uses the profile-seed as before. Guarded on same model + arity + fit epoch.
+            # starts from zero. Guarded on same model + arity + fit epoch.
             #
             # `need` above is the (6+k) state+A's this model's LM vector carries -- reused here so a
             # cached fit from a DIFFERENT model that happens to share this session's cache slot (it
@@ -1240,12 +1278,10 @@ def _apply_interactive(s, sid, mask_list, single=False):
                         seed_state = ps
                 except Exception:
                     seed_state = None
-            # Use the TIGHT delivery tol (refine_nongrav's default); radial_seed_all seeds the joint
-            # radial models (srp2/srp3/comet) off the gravity corner when there is NO cache to seed from.
+            # the TIGHT delivery tol (refine_nongrav's default)
             fit2 = fo.refine_nongrav(base, model, mask=mask, revert_if_worse=False,
-                                     asteroids=fo._nongrav_asteroids_gate(base),
-                                     constraints=(constraints or None),
-                                     radial_seed_all=True, seed_state=seed_state,
+                                     asteroids=ngdiscover._nongrav_asteroids_gate(base),
+                                     constraints=(constraints or None), seed_state=seed_state,
                                      profile_sigmas=False)   # linear sigma now; ± button computes the profile
             s.setdefault("ng_cache", {})[model] = fit2       # cache the CANONICAL fit (pre display re-anchor)
         elif constraints:
@@ -1425,6 +1461,37 @@ def full_step(sid, mask_list, single=False):
     return _apply_interactive(s, sid, mask_list, single=bool(single))
 
 
+def set_center(sid, center):
+    """Fit the session's observations again about what the user chose: a giant planet (the orbit
+    is searched for there and, on an arc too short to tell, held there), "sun" (never a planet)
+    or "auto" (the engine decides). A whole new fit with its own rejection, like Re-auto-solve:
+    the observations a wrong center rejected say nothing about the right one."""
+    s = _SESSIONS.get(sid)
+    if not s or s.get("fit") is None:
+        return {"ok": False, "error": "session expired -- re-fit the object", "expired": True}
+    center = str(center or "auto").strip().lower()
+    if center not in CENTERS:
+        return {"ok": False, "error": f"center must be one of {', '.join(CENTERS)}"}
+    fit = s["fit"]
+    old = (fit._ctx or {}).get("meta") or {}
+    meta = {k: old[k] for k in ("designation", "designations", "combined", "other_designations",
+                                "n_requested", "requested_designations", "format", "radar")
+            if k in old}
+    meta.setdefault("designation", fit.designation)
+    meta["center_request"] = center
+    payload = fit_obs_list(list(fit._obs), meta, _obscodes(), meta_extra={"source": "center"})
+    if payload.get("ok", True):
+        payload["fit_key"] = fitcache.put(_SESSIONS[payload["session"]]["fit"])
+    return payload
+
+
+def center_request_of(session=None, fit_key=None):
+    """The center the user chose for the fit on screen, so a re-fit of it keeps the choice."""
+    fit = _fit_for(session=session, fit_key=fit_key)
+    c = ((getattr(fit, "_ctx", None) or {}).get("meta") or {}).get("center_request")
+    return c if c in CENTERS else "auto"
+
+
 def reauto_solve(session=None, fit_key=None):
     """Re-run the FULL automatic pipeline on the currently-displayed fit's observation set --
     start orbit, extension/outlier rejection, asteroid polish, auto-nongrav discovery --
@@ -1442,6 +1509,7 @@ def reauto_solve(session=None, fit_key=None):
         "designations": present or [PASTE_PLACEHOLDER],
         "combined": len(present) > 1,
         "other_designations": present[1:],
+        "center_request": center_request_of(session=session, fit_key=fit_key),
     }
     payload = fit_obs_list(obs, meta, _obscodes(),
                            meta_extra={"source": "reauto",
@@ -1974,7 +2042,7 @@ def _itf_pending_block(s):
         t = tracklets.setdefault(sub, {"trksub": sub, "date": ln[15:25].strip(),
                                        "stn": ln[77:80], "n_obs": 0})
         t["n_obs"] += 1
-    doc, _err = _itf_live_linkage(s, live)
+    doc, _err, name_cautions = _itf_live_linkage(s, live)
     submittable, reason, possible = _pending_verdict(s, pend, fit, live, doc)
     return {
         "found": True,
@@ -1988,7 +2056,8 @@ def _itf_pending_block(s):
         "linkage": doc,
         "submittable": submittable,
         "direct_submit_allowed": _direct_submit_allowed(),
-        "warnings": itf_wording.humanize_all(pend.get("warnings")),
+        "warnings": _joined(itf_wording.humanize_all(pend.get("warnings")), name_cautions),
+        "name_cautions": name_cautions,         # joins the submit gate (itf_submit_web)
         # already humanized when the search stored them; never a submit gate
         "diagnostics": list(pend.get("diagnostics") or ()),
         "vetting": itf_wording.humanize_vetting(pend.get("vetting")),
@@ -2182,7 +2251,7 @@ def _ident_linkage_block(s):
     from pyroorb import ident_check
     try:
         # the same builder the submission uses, so what is shown and what is sent cannot differ
-        doc, err = _itf_live_linkage(s)
+        doc, err, name_cautions = _itf_live_linkage(s)
         verdict = ident_check.linkage_verdict(fit)
     except _deadline.DeadlineExceeded:
         # The fit's own bound ran out INSIDE the identification check (a solo baseline fit hands
@@ -2208,8 +2277,11 @@ def _ident_linkage_block(s):
                 "reason": f"not a linkage: {err}"}
     link = doc.get("links", {}).get("link_0", {})
     n_by_trksub = {}
-    for ln in _live_lines(s):
-        sub = ln[5:12].strip()
+    live = _live_lines(s)
+    # counted under the name the document gives each tracklet, not the one its line prints
+    names, _unnamed = name_tracklets("\n".join(live), known=link.get("designations"), fit=fit)
+    for ln in live:
+        sub = names.get(obs_unique_id(ln)) or ln[5:12].strip()
         n_by_trksub[sub] = n_by_trksub.get(sub, 0) + 1
     ids = [{"trksub": t[0], "date": t[1][:10], "stn": t[2],
             "n_obs": n_by_trksub.get(t[0], 0)}
@@ -2233,10 +2305,11 @@ def _ident_linkage_block(s):
         "linkage": doc,
         # ...shown for review, but a 'y2' cannot be TRANSMITTED: the document has no way to carry
         # the exception the identification rests on, so it goes to the MPC as a Jira ticket and
-        # the front end raises no button (ident_check.linkage_verdict['submittable']).
+        # the front end raises no button (ident_check.linkage_verdict['submittable']) -- a y2 of
+        # a NEO or a NEOCP object excepted (ident_check.exceptions_sendable): that one is sent.
         "submittable": bool(verdict.get("submittable", True)),
         "direct_submit_allowed": _direct_submit_allowed(),
-        "warnings": itf_wording.humanize_all(verdict["cautions"]),
+        "warnings": _joined(itf_wording.humanize_all(verdict["cautions"]), name_cautions),
         "vetting": {"clean": verdict["clean"], "reason": verdict["reason"],
                     "designations": len(link.get("designations") or []),
                     "trksubs": len(link.get("trksubs") or [])},
@@ -2253,7 +2326,8 @@ def _unsubmittable(block):
     """The refusal for a linkage the engine will not stand behind, or None when it will.
 
     OFFERED is not SUBMITTABLE. A 'y2' (the join rests on excepting whole tracklets, which the
-    identification document cannot express), a 'y-systematic' (the kept observations trend) and an
+    identification document cannot express; one of a NEO or a NEOCP object is submittable all the
+    same, ``ident_check.exceptions_sendable``), a 'y-systematic' (the kept observations trend) and an
     'unknown' (the check could not finish: an exception shape it could not measure, or a body's own
     record it could not fit alone) are all shown for review with their
     reasons -- and the front end raises no button for them -- but the verdict that hides the button
@@ -2374,7 +2448,10 @@ def _live_lines(s):
 def _itf_live_linkage(s, live_lines=None):
     """Build the MPC identification document from what is INCLUDED right now.
 
-    ``(doc, error)`` -- doc is None when the current set no longer makes a
+    ``(doc, error, cautions)`` -- ``cautions`` says which tracklets go by the name printed
+    on their line because the database could not name them (``itf.tracknames``): every
+    surface showing or sending ``doc`` shows them, and a Submit needs them acknowledged.
+    doc is None when the current set no longer makes a
     linkage (every linked tracklet switched off, say, leaving one id).  This is
     the same build_linkage the search runs, fed the live astrometry instead of
     the search's frozen output, so the rule "fewer than two distinct ids is not
@@ -2385,10 +2462,10 @@ def _itf_live_linkage(s, live_lines=None):
     pend = s.get("itf_pending") or {}
     fit = s.get("fit")
     if fit is None:
-        return None, "no fit on this session"
+        return None, "no fit on this session", []
     lines = live_lines if live_lines is not None else _live_lines(s)
     if not lines:
-        return None, "no included observations"
+        return None, "no included observations", []
     itf_ids = set(pend.get("itf_ids") or ())
     banned = set(pend.get("banned_designations") or ())
     if banned:
@@ -2398,7 +2475,7 @@ def _itf_live_linkage(s, live_lines=None):
         lines = [l for l in drop_designations("\n".join(lines) + "\n",
                                               banned).splitlines() if l.strip()]
         if not lines:
-            return None, "no submittable observations left"
+            return None, "no submittable observations left", []
     combined = "\n".join(lines) + "\n"
     itf_out = "\n".join(l for l in lines if obs_unique_id(l) in itf_ids)
     itf_out += "\n" if itf_out else ""
@@ -2423,23 +2500,21 @@ def _itf_live_linkage(s, live_lines=None):
         # family-primary convention.)
         primaries = sorted({o.get("designation") for o in fit._obs
                             if o.get("designation")})[:1]
-    return build_linkage(combined, ItfConfig(),
-                         fit=fit,
-                         primary_desigs=primaries,
-                         itf_obs_out=itf_out,
-                         trksubs=pend.get("itf_trksubs"))
+    doc, err = build_linkage(combined, ItfConfig(),
+                             fit=fit,
+                             primary_desigs=primaries,
+                             itf_obs_out=itf_out,
+                             trksubs=pend.get("itf_trksubs"))
+    from pyroorb.itf import tracknames
+    names = tracknames.unnamed(doc)
+    if not names:
+        return doc, err, []
+    return tracknames.accept_printed_names(doc), err, [tracknames.caution(names)]
 
 
-def _itf_trksubs(result):
-    """``{obs_unique_id: trksub}`` of a search result's ITF lines, from the
-    database column (itf.linkage.db_trksubs).  A linked result carries it; a
-    possible does not, so its registry (which banked every fitted candidate row)
-    answers for the same lines."""
-    ids = {obs_unique_id(l) for l in (result.itf_obs80 or "").splitlines() if l.strip()}
-    reg = getattr(result, "registry", None)
-    out = reg.trksubs(ids) if reg is not None and hasattr(reg, "trksubs") else {}
-    out.update(getattr(result, "itf_trksubs", None) or {})
-    return out
+def _joined(warnings, more):
+    """``warnings`` plus those of ``more`` not already there."""
+    return list(warnings or ()) + [w for w in more if w not in (warnings or ())]
 
 
 def _direct_submit_allowed():
@@ -2637,8 +2712,8 @@ def _trksub_counts(obs80_text):
 
 
 def _sr_linkage(combined, trial, itf_text, trksubs, primaries, cfg):
-    """``(doc, why)``: the identification document for a single-tracklet find when the whole
-    arc meets the ITF-to-ITF minimums (:func:`itf.srsearch.itfitf_check` on ``trial``, the
+    """``(doc, why)``: the identification document for a single-tracklet find (``why`` then
+    the printed-name caution, usually empty) when the whole arc meets the ITF-to-ITF minimums (:func:`itf.srsearch.itfitf_check` on ``trial``, the
     arc's fit), else ``(None, reason)``."""
     from pyroorb.itf import srsearch
     from pyroorb.itf.linkage import build_linkage
@@ -2650,7 +2725,10 @@ def _sr_linkage(combined, trial, itf_text, trksubs, primaries, cfg):
                              trksubs=dict(trksubs or {}))
     if doc is None:
         return None, str(err)
-    return doc, ""
+    from pyroorb.itf import tracknames
+    names = tracknames.unnamed(doc)
+    return (tracknames.accept_printed_names(doc),
+            tracknames.caution(names) if names else "")
 
 
 def _sr_web_result(sr, itf, seed_text, obscodes, primaries=(), cfg=None):
@@ -2685,6 +2763,8 @@ def _sr_web_result(sr, itf, seed_text, obscodes, primaries=(), cfg=None):
                          if k in ("rms", "chi2_dof", "max_z", "used", "count")}})
     head = f"single-tracklet search: linked {len(link.trkids)} tracklet(s) ({link.kind})"
 
+    name_cautions = []
+
     def judged(combined, trial, itf_text, trksubs):
         """(verdict, linkage, reason, trksubs) by the ITF-to-ITF minimums on ``trial``, the
         whole arc's fit (None: refitted here, as the regular search judges a TrialFit)."""
@@ -2704,6 +2784,7 @@ def _sr_web_result(sr, itf, seed_text, obscodes, primaries=(), cfg=None):
         else:
             doc, why = _sr_linkage(combined, trial, itf_text, subs, primaries, cfg)
         if doc is not None:
+            name_cautions[:] = [why] if why else []
             return (SearchVerdict.LINKED, doc,
                     "single-tracklet find meeting the ITF-to-ITF submission minimums", subs)
         return SearchVerdict.POSSIBLE, None, SR_REVIEW_ONLY + why + ")", subs
@@ -2714,7 +2795,7 @@ def _sr_web_result(sr, itf, seed_text, obscodes, primaries=(), cfg=None):
         verdict, doc, why, subs = judged(combined, trial, itf_text, r.itf_trksubs)
         # the find is judged whole here, the seed and every linked tracklet (the
         # ITF search attached no chimera judgement of its own)
-        warns = list(r.warnings or [])
+        warns = _joined(r.warnings, name_cautions if doc is not None else ())
         for caution in _sr_chimera_cautions(seed_text, itf_text, obscodes,
                                             core_text=sr_text):
             if caution not in warns:
@@ -3173,7 +3254,7 @@ def itf_search_web(session, options=None, mask_list=None, fit_key=None,
                                    if l.strip()}),
                 # the database trksub of each ITF line, which names its tracklet in
                 # the rebuilt document instead of the line's columns 6-12
-                "itf_trksubs": _itf_trksubs(result),
+                "itf_trksubs": result_trksubs(result),
                 "warnings": warnings,
                 # Advisory measurements (the residual-trend diagnostic) must survive a re-fit
                 # like the warnings do: they are computed by the SEARCH and nothing downstream
@@ -3199,6 +3280,9 @@ def itf_search_web(session, options=None, mask_list=None, fit_key=None,
                 "lines": [l for l in (result.combined_obs80 or "").splitlines()
                           if l.strip()],
             }
+            # Submit asks for the printed-name caution, so the page has it from the start
+            _d, _e, name_cautions = _itf_live_linkage(s_new)
+            warnings = _joined(warnings, name_cautions)
         # NOTE: ITF quality warnings are deliberately NOT copied into
         # summary["systematic"] -- that field is the O-C pane's residual-trend flag
         # and now reflects only the real systematic_misfit() verdict on the
@@ -3213,7 +3297,7 @@ def itf_search_web(session, options=None, mask_list=None, fit_key=None,
             "tracklets": sorted(tracklets.values(), key=lambda t: t["date"]),
             "added_obs": result.telemetry.get("obs_count", 0) or n_itf_lines,
             "itf_obs80": result.itf_obs80,
-            "linkage": result.linkage,      # shown for inspection
+            "linkage": accept_printed_names(result.linkage),    # shown for inspection
             "submittable": result.linkage is not None,
             "direct_submit_allowed": _direct_submit_allowed(),
             "warnings": warnings,           # surfaced as caution banners + submit gates
@@ -3290,6 +3374,7 @@ def itf_submit_web(session, acked_warnings=None, _submitter=None, *, name=None, 
     # the fit as it stands right now.
     required = (s.get("itf_warnings") or [] if s.get("itf_pending")
                 else block.get("warnings") or [])
+    required = _joined(required, block.get("name_cautions") or ())
     # ...plus any caution the leave-out orbit had vouched for that no longer stands on the
     # observations being submitted (the user changed the set since the search judged it)
     rejudged = _leaveout_rejudge(s) if s.get("itf_pending") else []
@@ -3316,7 +3401,7 @@ def itf_submit_web(session, acked_warnings=None, _submitter=None, *, name=None, 
                               (s.get("itf_pending") or {}).get("primaries") or ())
     if comet_why:
         return {"ok": False, "error": comet_why}
-    doc, err = _itf_live_linkage(s)
+    doc, err, _cautions = _itf_live_linkage(s)   # acknowledged above, in ``required``
     if doc is None:
         return {"ok": False,
                 "error": f"the current observation set is no longer a "
@@ -3417,7 +3502,7 @@ def itf_download_web(session, name, email):
     import copy
     # same live-state rule as submission: the file you download is the linkage
     # your current observation set makes, not the search's frozen output
-    live, err = _itf_live_linkage(s)
+    live, err, name_cautions = _itf_live_linkage(s)
     if live is None:
         return {"ok": False,
                 "error": f"the current observation set is no longer a "
@@ -3459,6 +3544,7 @@ def itf_download_web(session, name, email):
     first = (link.get("designations") or link.get("trksubs") or ["linkage"])[0]
     prefix = "itf_" if s.get("itf_pending") else "ident_"
     fname = prefix + re.sub(r"[^A-Za-z0-9_-]+", "", str(first)) + ".json"
+    note = "; ".join(_joined([note] if note else [], name_cautions)) or None
     return {"ok": True, "filename": fname, "document": doc, "note": note}
 
 
@@ -3685,9 +3771,7 @@ def set_epoch(sid, epoch, mask_list=None):
     if model:                                      # re-derive the active out-gassing at the new
         try:                                       # epoch (reseeds from the re-anchored gravity
             fit2 = fo.refine_nongrav(grav2, model, mask=mask, revert_if_worse=False,
-                                     asteroids=fo._nongrav_asteroids_gate(grav2),
-                                     radial_seed_all=True,   # match _apply_interactive: seed the joint
-                                     #   radial models + converge to the true minimum (tight default tol)
+                                     asteroids=ngdiscover._nongrav_asteroids_gate(grav2),
                                      profile_sigmas=False)   # ± computed on demand by the button
         except Exception as ex:
             return {"ok": False, "error": f"set-epoch (nongrav re-anchor) failed: "
@@ -3716,7 +3800,10 @@ def _public_fetch_errors(meta):
     return dict(pub)
 
 
-MAX_DESIGS = 4   # more than this in the box is a paste mistake, not a real linkage
+# A guard against pasting a whole list or file into the box, not a judgement on linkages:
+# a real linkage can join several tracklets and designations ("S8632a@568/2004-12-12, ...,
+# S5212b, S63277, w525891" is five). Each one costs only a fetch; the fit is one object.
+MAX_DESIGS = 25
 
 _YEAR_RE = re.compile(r"^\d{4}$")
 # A comet-form provisional carries its half-month letter+number after a space, just like an
@@ -3745,6 +3832,7 @@ def parse_designations(text):
         "K10V65L   K21U12A"        -> ["K10V65L", "K21U12A"]
         "C/2023 A3"                -> ["C/2023 A3"]
         "S/2003 J 2"               -> ["S/2003 J 2"]       # natural satellite (two internal spaces)
+        "Saturn IX"                -> ["Saturn IX"]        # numbered satellite (also "Saturn 9")
     """
     if not text:
         return []
@@ -3766,19 +3854,13 @@ def parse_designations(text):
             else:
                 out.append(f"{t} {suffix}")     # year + provisional suffix -> one desig
                 i += 2
+        elif i + 1 < n and packing.satellite_planet(f"{t} {raw[i + 1]}"):
+            out.append(f"{t} {raw[i + 1]}")     # numbered satellite: "Saturn IX", "Jupiter 6"
+            i += 2
         else:
             out.append(t)
             i += 1
     return out
-
-
-def pluto_banned_payload():
-    """The error payload returned for any banned Pluto fit: ``ok:False`` so the front
-    end's failure path fires, plus ``pluto_banned``/``banner`` so it can raise a
-    prominent banner with the engine's PLUTO_BAN_MSG (Pluto is a DE440 perturber and
-    cannot be fit unperturbed by itself)."""
-    return {"ok": False, "error": guards.PLUTO_BAN_MSG,
-            "banner": guards.PLUTO_BAN_MSG, "pluto_banned": True}
 
 
 def self_perturber_banner(name):
@@ -3799,12 +3881,8 @@ def run_fit(desig, force=False):
         return {"ok": False, "error": "no designation given"}
     if len(desigs) > MAX_DESIGS:
         return {"ok": False, "error": f"too many designations ({len(desigs)}); the limit "
-                f"is {MAX_DESIGS} — a longer list is probably a paste mistake"}
+                f"is {MAX_DESIGS} — is this a pasted list?"}
     desigs = [obs_sources.ensure_unpacked(d) for d in desigs]   # accept packed or unpacked
-    # Pluto ban (by typed name/number): a DE440 perturber, can't be fit unperturbed by
-    # itself. A self-identifying-by-number fetch is caught again in fit_obs_list/fit_orbit.
-    if any(guards.is_pluto(d) for d in desigs):
-        return pluto_banned_payload()
     obscodes = _obscodes()
     obs_sources.pop_unknown_obscodes()       # reset the collector so we surface only this fetch's
     try:
@@ -3859,9 +3937,9 @@ def run_fit(desig, force=False):
 
 
 def post_discovery_tail(display, obscodes, radar_rows=()):
-    """The web's name for :func:`fit_object.post_discovery_tail` (the radar refine, the final
+    """The web's name for :func:`ngdiscover.post_discovery_tail` (the radar refine, the final
     reclaim and the delivered verification, each failing loud); returns ``(display, model)``."""
-    return fo.post_discovery_tail(display, obscodes, radar_rows)
+    return ngdiscover.post_discovery_tail(display, obscodes, radar_rows)
 
 
 def announce_field(fit, grav):
@@ -3894,10 +3972,11 @@ def fit_obs_list(obs, meta, obscodes, force=False, meta_extra=None):
     # Drain any ground obs dropped during parsing (fetch or paste) for an unrecognised
     # station -> surfaced on the payload so the UI can warn the table may be stale.
     unknown = obs_sources.pop_unknown_obscodes()
-    # Pluto ban: catch obs that self-identify as 134340 / Pluto (e.g. a paste, or a
-    # fetch that came back under Pluto's number) before any fit work runs.
-    if any(guards.is_pluto(c) for c in guards._pluto_candidates(meta=meta, obs=obs)):
-        return pluto_banned_payload()
+    # Pluto (typed, or obs that self-identify as 134340) is never fitted: fit_orbit delivers
+    # DE440's own orbit with the residuals against it, and no published orbit is fetched.
+    is_ephemeris = guards.requests_pluto(meta=meta, obs=obs)
+    asked = (meta or {}).get("center_request") or "auto"
+    planet = asked if asked not in ("auto", "sun") else None
     try:
         arc_extend.SNAPSHOTS = True          # capture per-stage state+mask for the replay
         # auto_nongrav=False here: keep this a PURE gravity fit so it can serve as the
@@ -3905,9 +3984,9 @@ def fit_obs_list(obs, meta, obscodes, force=False, meta_extra=None):
         # explicitly below and DISPLAY its result, but never overwrite the baseline.
         fit = fo.fit_orbit(obs, obscodes, desig=meta["designation"],
                            meta=meta, verbose=False, force=force, auto_nongrav=False,
-                           mpc_seed=fo.fetch_mpc_seed(obs, meta))
-    except guards.PlutoBanError:
-        return pluto_banned_payload()
+                           center=planet, auto_center=False if asked == "sun" else None,
+                           mpc_seed=(None if is_ephemeris or planet
+                                     else fo.fetch_mpc_seed(obs, meta)))
     except Exception as ex:
         return {"ok": False, "error": f"fit failed: {errors.describe(ex)}"}
     finally:
@@ -3919,22 +3998,26 @@ def fit_obs_list(obs, meta, obscodes, force=False, meta_extra=None):
     grav = fit
     try:
         fit = fo.refine_perturbers(fit)
-        if "skipped" in (fit.perturber_screen or {}):
+        if "skipped" in (fit.perturber_screen or {}) and fit.center is None:
             info = fit.perturber_screen
             fit = fo.refine_asteroids(grav)
             fit.perturber_screen = info
     except Exception:
         fit = grav
     # Automatic non-gravitational discovery IN THE SETTLED FIELD -- the one stage the CLI and
-    # the public fit_orbit run too (fit_object.discover_nongrav_after_field): comet out-gassing
+    # the public fit_orbit run too (ngdiscover.discover_nongrav_after_field): comet out-gassing
     # first, then Yarkovsky/SRP, then the post-discovery tail (radar refine, reclaim, delivered
     # verification -- where a basin-escape phantom such as 2012 VP6's yarkovsky dies). `fit`
     # (gravity/asteroid) stays the session baseline the dropdown reseeds from; the discovered
     # orbit is DISPLAYED and its model pre-selected.
-    display, auto_model = fo.discover_nongrav_after_field(fit, obscodes,
+    display, auto_model = ngdiscover.discover_nongrav_after_field(fit, obscodes,
                                                           (meta or {}).get("radar") or [])
     payload = serialise_fit(display)
     payload["nongrav_auto"] = auto_model
+    # why, when the model was fixed in advance for this object instead (fixedmodels)
+    fixed = (display.nongrav_discovery or {}).get("fixed") or {}
+    payload["nongrav_fixed"] = fixed.get("reason")
+    payload["nongrav_fixed_gravity"] = fixed.get("model") == "gravity"
     payload["asteroids_auto"] = announce_field(fit, grav)
     # What the perturber screen did, for the fit page: picks, top scores, whether kept.
     payload["perturbers"] = getattr(fit, "perturber_screen", None)
@@ -3948,7 +4031,7 @@ def fit_obs_list(obs, meta, obscodes, force=False, meta_extra=None):
         _SESSIONS[sid]["model"] = auto_model      # (a model switch / Full step keeps using it)
         _SESSIONS[sid]["fit"] = display
         # Seed the per-model cache with the auto-detected orbit so re-selecting it reproduces the
-        # auto fit exactly (the canonical good minimum), not a fresh profile-seed. See _apply_interactive.
+        # auto fit exactly (the canonical good minimum), not a fresh solve. See _apply_interactive.
         _SESSIONS[sid]["ng_cache"] = {auto_model: display}
     payload["session"] = sid
     payload["meta"] = dict(meta_extra or {})
@@ -4069,8 +4152,6 @@ def published_orbit(desig):
     d = (desig or "").strip()
     if not d:
         return {"ok": False, "error": "no designation given"}
-    if guards.is_pluto(d):
-        return pluto_banned_payload()
     try:
         d = obs_sources.ensure_unpacked(d)
     except Exception as ex:
@@ -4152,13 +4233,11 @@ def run_fit_queued(desig, force=False, fresh=False):
         return {"ok": False, "error": "no designation given"}
     if len(desigs) > MAX_DESIGS:
         return {"ok": False, "error": f"too many designations ({len(desigs)}); the limit "
-                f"is {MAX_DESIGS} — a longer list is probably a paste mistake"}
+                f"is {MAX_DESIGS} — is this a pasted list?"}
     try:
         desigs = [obs_sources.ensure_unpacked(d) for d in desigs]
     except Exception as ex:
         return {"ok": False, "error": f"could not read that designation: {ex}"}
-    if any(guards.is_pluto(d) for d in desigs):
-        return pluto_banned_payload()
     joined = ",".join(desigs)
     return fitqueue.submit(fitqueue.fit_key(desigs, force),
                            _ft.partial(_fit_for_queue, joined, force),
@@ -4176,68 +4255,38 @@ def session_from_job(job_id):
     (POST /api/session), so a shared fit can be played with by many people at
     once without any of them editing each other's copy.
 
-    Cheap by design.  Nothing is re-fitted: ``_build_evaluator`` rebuilds the
-    observer geometry and a fresh rebound base sim from the same observations,
-    which is deterministic and costs about a second even on a large arc, while
-    the solved state, mask, history and selectors are simply carried across.
-    Finding the state is what a fit is expensive for; rebuilding the machinery
-    around it is not.
+    Cheap by design.  Nothing is re-fitted and nothing is rebuilt: each orbit of the
+    template is copied with a ctx of its own (``fit_object.private_ctx``), a fresh base
+    sim under it, while the solved state, mask, history and selectors are simply carried
+    across.
 
-    The template itself is READ-ONLY and stays that way -- every mutable thing
-    (the evaluator, the history list, the per-model cache) is copied, and the
-    read-mostly displayed fit is replaced the moment the client interacts.
+    The template itself is READ-ONLY and stays that way -- the session holds no evaluator,
+    ctx, history list or per-model cache of the template's, only copies.
     """
     tmpl = fitqueue.retained(job_id)
     if tmpl is None:
         return {"ok": False, "expired": True,
                 "error": "that fit has expired -- re-run it to interact with it"}
     try:
-        pure = tmpl["grav_pure"]
-        gfit = tmpl["grav_fit"]
-        obs = list(pure._obs)
-        ctx_old = pure._ctx
-        _ev, ctx = fo._build_evaluator(obs, _obscodes(), float(ctx_old["epoch_tdb"]))
-        for k in ("desig", "meta", "seed_d", "method"):
-            if k in ctx_old:
-                ctx[k] = ctx_old[k]
-        # Geometry (ra/dec/times/backend) IS a pure function of the obs and is safe to
-        # rebuild -- but per-obs SIGMA is not. Arc extension's
-        # _relax_overconfident_obscodes (arc_extend.py) permanently widens a whole
-        # station's weighting/rejection sigma IN PLACE on the LIVE evaluator when that
-        # station's reported precision looks over-confident for this object, and the
-        # correction lives ONLY on that evaluator -- never written back to the
-        # observation record. A fresh _build_evaluator call re-derives sigma from the
-        # raw (still-tight) reported values and silently undoes the relaxation, so a
-        # cloned session ends up fitting that station tighter than the original ever
-        # did. Found on 2012 VP6's M57 tracklet (reported 0.12"-0.33", relaxed to
-        # 0.5") -- invisible on a well-determined fit, but enough to walk a weakly-
-        # determined Yarkovsky A2 to a measurably different converged value, so
-        # re-selecting "yarkovsky" after a session restore silently stopped
-        # reproducing the original auto-detected orbit. Carry the LIVE evaluator's
-        # sigma arrays across verbatim instead of re-deriving them (same fix for the
-        # phase-bridge link-relaxation state, the analogous in-place correction for a
-        # multi-revolution link).
-        old_ev = ctx_old["ev"]
-        _ev.sig_ra = np.array(old_ev.sig_ra, copy=True)
-        _ev.sig_dec = np.array(old_ev.sig_dec, copy=True)
-        _ev.fit_sig_ra = np.array(old_ev.fit_sig_ra, copy=True)
-        _ev.fit_sig_dec = np.array(old_ev.fit_sig_dec, copy=True)
-        _ev._link_saved = (None if old_ev._link_saved is None
-                           else tuple(np.array(a, copy=True) for a in old_ev._link_saved))
-        _ev._link_relaxed_mask = (None if old_ev._link_relaxed_mask is None
-                                  else np.array(old_ev._link_relaxed_mask, copy=True))
-        _ev._resid_key = _ev._sub_key = None       # sigma changed -> drop the stale memo
-        pure2 = _copy_mod.copy(pure)
-        pure2._ctx = ctx
-        if gfit is pure:
-            gfit2 = pure2
-        else:                                   # the asteroid-polished baseline
-            # in the template's OWN field: the screen's 16 + extras (a perturbers.Field), not
-            # the bare 16 -- `True` here silently dropped e.g. (471) Papagena for 352870
-            ev_a, ctx_a = fo.with_force_model(ctx, gfit.asteroids or True, gfit)
-            ev_a.nongrav = None
-            gfit2 = _copy_mod.copy(gfit)
-            gfit2._ctx = ctx_a
+        # Every orbit of the template gets a ctx of the session's own, copied whole
+        # (fo.private_ctx): its evaluator as the fit left it, its force model, its radar
+        # rows. Nothing is rebuilt from the observations and nothing is listed here, so
+        # state the engine gains later is carried without this function hearing of it.
+        memo, copies = {}, {}
+
+        def private(fit):
+            if fit is None or getattr(fit, "_ctx", None) is None:
+                return fit
+            if id(fit) not in copies:
+                fit2 = _copy_mod.copy(fit)
+                fit2._ctx = fo.private_ctx(fit._ctx, memo)
+                copies[id(fit)] = fit2
+            return copies[id(fit)]
+
+        pure2 = private(tmpl["grav_pure"])
+        gfit2 = private(tmpl["grav_fit"])
+        shown = private(tmpl.get("fit"))
+        ng_cache = {m: private(f) for m, f in (tmpl.get("ng_cache") or {}).items()}
     except Exception as ex:
         return {"ok": False, "error": f"could not restore that fit: "
                                       f"{errors.describe(ex)}"}
@@ -4258,14 +4307,10 @@ def session_from_job(job_id):
             "auto_detail": [dict(e) for e in tmpl.get("auto_detail") or []],
             "ast_state": (None if ast_state is None
                           else np.asarray(ast_state, dtype=float).copy()),
-            # Read-mostly carry-overs from the template: the DISPLAYED orbit (which
-            # may be an auto-detected nongrav fit) and the per-model cache that
-            # makes re-selecting a model reproduce it.  The dict is copied so a
-            # later write cannot reach the template; the fits inside it are only
-            # ever read, and _apply_interactive replaces the displayed one with a
-            # privately-built orbit on the first interaction.
-            "fit": tmpl.get("fit"), "ng_cache": dict(tmpl.get("ng_cache") or {}),
-            "epoch_tdb": float(tmpl.get("epoch_tdb", ctx["epoch_tdb"])),
+            # the DISPLAYED orbit (which may be an auto-detected nongrav fit) and the
+            # per-model cache that makes re-selecting a model reproduce it
+            "fit": shown, "ng_cache": ng_cache,
+            "epoch_tdb": float(tmpl.get("epoch_tdb", pure2._ctx["epoch_tdb"])),
         }
         pend = tmpl.get("itf_pending")
         if pend:

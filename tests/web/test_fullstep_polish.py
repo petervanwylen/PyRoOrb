@@ -44,25 +44,21 @@ def _session():
     return sid, s
 
 
-def test_polish_beats_loose_from_offmin_seed():
-    """From an identical off-minimum seed, the loose solve (old default) stays stranded
-    above the minimum; the polish solve reaches it. This is the fix, isolated."""
+def test_polish_reaches_the_minimum_from_offmin_seed():
+    """From an off-minimum seed the polish solve reaches the minimum, and is never above the loose
+    one. (Integrated at 1e-5 the loose solve stranded here; at 1e-6 it arrives too.)"""
     sid, s = _session()
     ev = s["ctx"]["ev"]
     mask = np.asarray(s["grav_fit"]._mask, dtype=bool)
     min_state, _ = ev.fit(np.asarray(s["state"], dtype=float), mask, thin=False, polish=True)
     min_rms = ev.rms_norm(min_state, mask)
     off = min_state * (1.0 + KICK)
-    loose_state, _ = ev.fit(off, mask, thin=False)                 # old behaviour
-    polish_state, _ = ev.fit(off, mask, thin=False, polish=True)   # the fix
-    loose_rms = ev.rms_norm(loose_state, mask)
+    assert ev.rms_norm(off, mask) > 1.5 * min_rms                  # the kick is a real one
+    loose_state, _ = ev.fit(off, mask, thin=False)
+    polish_state, _ = ev.fit(off, mask, thin=False, polish=True)
     polish_rms = ev.rms_norm(polish_state, mask)
-    # polish recovers the minimum...
     assert polish_rms <= min_rms * 1.02, f"polish missed the minimum: {polish_rms:.5f} vs {min_rms:.5f}"
-    # ...and clearly beats the stranded loose solve
-    assert polish_rms < loose_rms * 0.98, \
-        f"polish did not beat the frozen loose solve: loose={loose_rms:.5f} polish={polish_rms:.5f}"
-    print(f"OK contrast: min={min_rms:.5f} loose={loose_rms:.5f} polish={polish_rms:.5f}")
+    assert polish_rms <= ev.rms_norm(loose_state, mask) * (1.0 + 1e-6)
 
 
 def test_fullstep_recovers_offmin_seed_end_to_end():
@@ -83,6 +79,6 @@ def test_fullstep_recovers_offmin_seed_end_to_end():
 
 
 if __name__ == "__main__":
-    test_polish_beats_loose_from_offmin_seed()
+    test_polish_reaches_the_minimum_from_offmin_seed()
     test_fullstep_recovers_offmin_seed_end_to_end()
     print("all passed")

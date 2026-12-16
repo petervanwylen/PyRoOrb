@@ -66,6 +66,8 @@ Endpoints:
     GET  /api/export/covar      find_orb's covar.json (covar / state_vect / epoch, ecliptic
                                 J2000) for ?session=/?key=/?desig=
     GET  /api/ephem_site        whether ?site= is a ground station with a horizon
+    GET  /api/moons             the planet's known irregular moons (?planet=), for the 3D view
+    GET  /api/sat_track         a satellite's integrated path about its planet around ?jd=
     GET  /api/impact            Phase-1 impact location (where/when it hits) for ?session=/?key=/?desig=
     GET  /api/environment       read-only host inventory (data files / ephemerides / env) for Settings
     GET  /memory                the memory-attribution page (static). It and /api/memory
@@ -115,6 +117,7 @@ from pyroorb.web import engine_api  # noqa: E402
 from pyroorb.web import loader      # noqa: E402  (paste-an-obs-blob loader)
 from pyroorb.web import heldobs     # noqa: E402  (observations the page keeps for a re-fit)
 from pyroorb.web import exporters   # noqa: E402  (pseudo-MPEC + ephemeris text)
+from pyroorb.web import satview     # noqa: E402  (the planet-centered 3D view's data)
 from pyroorb.web import fitcache    # noqa: E402  (reuse / re-derive a fit for export)
 from pyroorb.web import webmem      # noqa: E402  (the /memory attribution page)
 from pyroorb.web import ratelimit   # noqa: E402  (per-client limits on the costly routes)
@@ -445,6 +448,12 @@ def _ephem_filters(qs):
             "suppress_unobservable": str(unobs).lower() in ("1", "true", "yes", "on")}
 
 
+def _export_center(fit, qs):
+    """The planet an export is centered on: the satellite's own, when the page asks for the
+    planet-centered orbit (``?about=planet``); else None, the Sun."""
+    return getattr(fit, "center", None) if (qs.get("about") or [""])[0] == "planet" else None
+
+
 def _orbit_export_refusal(fit):
     """A refusal message when this fit has no orbit to export, else None.
 
@@ -636,6 +645,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/add_obs": "paste",
         "/api/fit_held": "paste",
         "/api/reauto": "paste",
+        "/api/center": "paste",
         "/api/itf_search": "itf",
         "/api/random_object": "random",
         # Cheap for US and a request to the MPC for THEM: limited so the site cannot be
@@ -830,6 +840,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._export_egress(path.rsplit("/", 1)[1], qs)
         if path == "/api/ephem":
             return self._ephem_json(qs)
+        if path == "/api/moons":
+            return self._send(200, satview.moons((qs.get("planet") or [""])[0]))
+        if path == "/api/sat_track":
+            try:
+                fit = self._resolve_fit(qs)
+                if _orbit_export_refusal(fit):
+                    raise ValueError("this arc does not determine an orbit")
+                data = satview.track(fit, float((qs.get("jd") or ["nan"])[0]))
+            except Exception as ex:
+                data = {"ok": False, "error": errors.describe(ex)}
+            return self._send(200, data)
         if path == "/api/impact":
             return self._impact_json(qs)
         if path == "/api/itf_trace":
@@ -968,12 +989,15 @@ class Handler(BaseHTTPRequestHandler):
             refusal = _orbit_export_refusal(fit)
             if refusal:
                 return self._send(200, refusal, "text/plain; charset=utf-8")
+            about = _export_center(fit, qs)
             if kind == "elements":
-                text = egress.to_eightline(fit)
+                text = egress.to_eightline(fit, about=about)
+            elif kind == "mpcorb" and about:       # MPCORB has no planet-centered form
+                text = egress.to_satellite_line(fit, about)
             elif kind == "mpcorb":
                 text = egress.MPCORB_HEADER + "\n" + egress.to_mpcorb(fit)
             else:                                  # sof
-                text = egress.to_sof(fit)
+                text = egress.to_sof(fit, about=about)
         except Exception as ex:
             return self._send(200, f"export failed: {errors.describe(ex)}",
                               "text/plain; charset=utf-8")
@@ -990,7 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
             refusal = _orbit_export_refusal(fit)
             if refusal:
                 return self._send(200, {"error": refusal})
-            doc = _nan_safe(egress.state_vector_document(fit))
+            doc = _nan_safe(egress.state_vector_document(fit, _export_center(fit, qs)))
             text = json.dumps(doc, indent=2)
         except Exception as ex:
             return self._send(200, {"error": f"export failed: {errors.describe(ex)}"})
@@ -1113,6 +1137,10 @@ class Handler(BaseHTTPRequestHandler):
             lambda: engine_api.reauto_solve(
                 session=d.get("session"), fit_key=d.get("fit_key")),
             _SYNC_FIT_DEADLINE, label="reauto"),
+        # "orbit about": a whole fit again, about the planet (or the Sun) the user chose
+        "/api/center": lambda d: engine_api.fitqueue.run_bounded(
+            lambda: engine_api.set_center(d.get("session"), d.get("center")),
+            _SYNC_FIT_DEADLINE, label="center"),
         "/api/nongrav": lambda d: _pooled("nongrav", lambda: engine_api.run_nongrav(
             d.get("session"), d.get("model"), d.get("mask"))),
         # The jackknife is up to JACKKNIFE_MAX_REFITS independent refits: the

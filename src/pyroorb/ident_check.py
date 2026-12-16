@@ -1501,6 +1501,28 @@ def examine_or_no(fit):
 _JD_ORDINAL0 = 1721424.5     # JD of proleptic-Gregorian ordinal day 0.0 (datetime.toordinal)
 
 
+def exceptions_sendable(fit):
+    """Why an identification WITH EXCEPTIONS (a 'y2') may be transmitted all the same, or None.
+
+    The identification document cannot say "except these observations", so a y2 normally goes
+    to the MPC as a Jira ticket. Two kinds of object are sent as they stand: a NEO, by the
+    search's own NEO test on the joint orbit (:func:`itf.anchor.is_neo`), and anything on the
+    NEOCP (an observation fetched from it, the flag that stamps the document
+    ``identification_type: "neocp"``). The MPC's processing refuses such a document over the
+    excepted tracklet and the MPC then resolves it by hand, so a ticket adds nothing. Orbit
+    elements that cannot be read make no NEO: the stricter rule applies."""
+    if any(o.get("neocp") for o in fit._obs):
+        return "the object is on the NEOCP"
+    from pyroorb.itf import anchor
+    from pyroorb.itf.config import ItfConfig
+    try:
+        if anchor.is_neo(ItfConfig(), _element(fit, "q"), _element(fit, "e")):
+            return "the object is a NEO"
+    except Exception:
+        pass
+    return None
+
+
 def itf_muster_problem(fit):
     """Why the identification's KEPT observations would not pass the ITF search's own
     submission floor, or None when they would (or the object is a NEO).
@@ -1808,7 +1830,9 @@ def _linkage_verdict(fit):
       * 'y2' -- the join requires EXCEPTING whole tracklets. Offered for review with the exception
         named (disowning a night somebody reported is a claim a human makes, not the engine), but
         NOT submittable: the document has no way to say "except these observations", so it goes to
-        the MPC as a Jira ticket;
+        the MPC as a Jira ticket -- unless the object is a NEO or on the NEOCP
+        (:func:`exceptions_sendable`): there it IS submittable, the MPC resolving by hand the
+        document its processing refuses;
       * 'y-systematic' -- accepted, but the kept residuals TREND. Offered for review, NOT
         submittable, matching the batch, which does not write one either. The trend can have an
         innocent cause and a real identification can show it (2025 OT173 = 2014 EN155), so the fit
@@ -1867,7 +1891,10 @@ def _linkage_verdict(fit):
     # the thing a human has to agree with before anything is submitted.
     y2 = is_ident and n_except > EXCEPT_CLEAN_MAX_OBS
     clean = is_ident and not y2
-    submittable = not y2 and not unknown   # ...until a residual trend withdraws it below
+    # ...a y2 only for a NEO or a NEOCP object, where the MPC resolves the refused document
+    y2_sendable = exceptions_sendable(fit) if y2 else None
+    # ...until a residual trend or the ITF floor withdraws it below
+    submittable = (not y2 or bool(y2_sendable)) and not unknown
     code_override = None
     code, reason = examine_or_no(fit)
     cautions = []
@@ -1896,10 +1923,16 @@ def _linkage_verdict(fit):
         what = " and ".join(trks) if trks else f"{n_except} observations"
         is_are, that = ("are", "those tracklets") if len(trks) != 1 else ("is", "that tracklet")
         reason = (f"an identification WITH EXCEPTIONS -- the join holds only if the {what} {is_are} "
-                  f"not this object. Check {that} in the record before claiming anything. "
-                  f"NOT submittable here: an identification document has no way to say 'except "
-                  f"these observations', so an identification with exceptions goes to the MPC "
-                  f"as a Jira ticket.")
+                  f"not this object. Check {that} in the record before claiming anything. ")
+        if y2_sendable:
+            reason += (f"Submittable because {y2_sendable}: an identification document has no "
+                       f"way to say 'except these observations', so the MPC's processing will "
+                       f"refuse it and the MPC then resolves it by hand -- no Jira ticket is "
+                       f"needed.")
+        else:
+            reason += ("NOT submittable here: an identification document has no way to say "
+                       "'except these observations', so an identification with exceptions goes "
+                       "to the MPC as a Jira ticket.")
     elif not is_ident:
         if code != "y-examine":
             return {"offer": False, "clean": False, "code": "no", "submittable": False,
@@ -2003,7 +2036,8 @@ def _linkage_verdict(fit):
             # ...offered for REVIEW, but neither a y2 nor a 'y-systematic' is transmissible: the
             # document cannot carry the exception a y2 depends on (sending it would claim the
             # excepted tracklet AS this object), and a trending link is one the batch refuses to
-            # write at all. Both stay on screen with their reason; neither raises a button.
+            # write at all. Both stay on screen with their reason; neither raises a button --
+            # except a y2 of a NEO or a NEOCP object (exceptions_sendable), which is sent.
             "submittable": submittable,
             "reason": "clean identification" if clean else reason,
             "cautions": cautions,
@@ -2268,7 +2302,10 @@ def offset_nights_misfit(fit):
 def residual_warning(fit):
     """The fit banner's verdict on the residuals (web O-C pane and CLI WARNING line): the
     :func:`systematic_misfit` description, else the :func:`offset_nights_misfit` one, else None.
-    One function so both surfaces say the same thing."""
+    One function so both surfaces say the same thing. An ephemeris body's orbit was not fitted
+    to these observations, so their structure says nothing about it: no banner."""
+    if getattr(fit, "ephemeris_body", None):
+        return None
     return systematic_misfit(fit) or offset_nights_misfit(fit)
 
 

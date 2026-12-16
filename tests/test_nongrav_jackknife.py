@@ -9,6 +9,7 @@ both live there unnoticed.
 import numpy as np
 import pytest
 import pyroorb.fit_object as fo
+from pyroorb import ngdiscover
 
 
 # --- the cloud -> verdict arithmetic -------------------------------------------------------
@@ -263,18 +264,18 @@ def test_nongrav_asteroids_gate(monkeypatch):
 
     monkeypatch.setattr(fa, "asteroid_kernel_path", lambda: "/x/sb441-n16.bsp")
     monkeypatch.delenv("PYROORB_NG_ASTEROIDS", raising=False)
-    assert fo._nongrav_asteroids_gate(_F(4000, 2.3)) is True
-    assert fo._nongrav_asteroids_gate(_F(3000, 2.3)) is False        # arc too short
-    assert fo._nongrav_asteroids_gate(_F(4000, 1.4)) is False        # aphelion inside the belt
-    assert fo._nongrav_asteroids_gate(_F(4000, 2.3, backend=object())) is False   # rebound fallback
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 2.3)) is True
+    assert ngdiscover._nongrav_asteroids_gate(_F(3000, 2.3)) is False        # arc too short
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 1.4)) is False        # aphelion inside the belt
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 2.3, backend=object())) is False   # rebound fallback
     monkeypatch.setattr(fa, "asteroid_kernel_path", lambda: None)
     monkeypatch.setattr(fa, "_field_kernel", lambda: "/x/pyroorb-perturbers.bsp")
-    assert fo._nongrav_asteroids_gate(_F(4000, 2.3)) is True         # the 16 from the kernel
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 2.3)) is True         # the 16 from the kernel
     monkeypatch.setattr(fa, "_field_kernel", lambda: None)
-    assert fo._nongrav_asteroids_gate(_F(4000, 2.3)) is False        # no kernel at all
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 2.3)) is False        # no kernel at all
     monkeypatch.setattr(fa, "asteroid_kernel_path", lambda: "/x/sb441-n16.bsp")
     monkeypatch.setenv("PYROORB_NG_ASTEROIDS", "0")
-    assert fo._nongrav_asteroids_gate(_F(4000, 2.3)) is False        # kill switch
+    assert ngdiscover._nongrav_asteroids_gate(_F(4000, 2.3)) is False        # kill switch
 
 
 def test_asteroids_detection_recheck_arithmetic(monkeypatch):
@@ -312,18 +313,18 @@ def test_asteroids_detection_recheck_arithmetic(monkeypatch):
     # gravity refit lands at chi2 = 8*2^2 = 32; the delivered yarkovsky at 8*1 = 8:
     # dBIC = 24 - 1*ln(20) ~ 21 >= 15 -> the detection SURVIVES better physics
     monkeypatch.setattr(fo, "_make_ng_residual", _fake_factory(2.0))
-    rec, ok = fo._asteroids_detection_recheck(ctx, _Fit([0]), _Fit(np.ones(8)),
+    rec, ok = ngdiscover._asteroids_detection_recheck(ctx, _Fit([0]), _Fit(np.ones(8)),
                                               mask, "yarkovsky", 20)
-    assert ok is True and rec["dbic"] > fo.NONGRAV_BIC_MARGIN
+    assert ok is True and rec["dbic"] > ngdiscover.NONGRAV_BIC_MARGIN
     assert rec["chi2_grav"] == 32.0 and rec["chi2_model"] == 8.0 and rec["dp"] == 1
 
     # gravity under perturbers is nearly as good (chi2 10.1) -> dBIC ~ -0.9: the planets-only
     # justification WAS the perturbers; the caller must revert
     monkeypatch.setattr(fo, "_make_ng_residual",
                         _fake_factory(np.sqrt(10.1 / 8.0)))
-    rec, ok = fo._asteroids_detection_recheck(ctx, _Fit([0]), _Fit(np.ones(8)),
+    rec, ok = ngdiscover._asteroids_detection_recheck(ctx, _Fit([0]), _Fit(np.ones(8)),
                                               mask, "yarkovsky", 20)
-    assert ok is False and rec["dbic"] < fo.NONGRAV_BIC_MARGIN
+    assert ok is False and rec["dbic"] < ngdiscover.NONGRAV_BIC_MARGIN
 
 
 def test_final_reclaim_is_a_noop_without_a_late_mover():
@@ -413,26 +414,26 @@ def test_mask_recheck_skip_paths_and_arithmetic(monkeypatch):
 
     # env kill switch: recorded, never vetoes, nothing else runs
     monkeypatch.setenv("PYROORB_NG_MASK_RECHECK", "0")
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(), mask, 200)
     assert ok is True and rec["skipped"] == "env"
     monkeypatch.delenv("PYROORB_NG_MASK_RECHECK")
 
     # identical fixed points -> Phase A skipped; the visibility floor reads the retest's own
     # same-mask numbers: a 20% raw gain clears it
     monkeypatch.setattr(ae, "auto_reject_within_arc", lambda ev, m, s: 0)
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(rms0=0.50, rms_model=0.40), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(rms0=0.50, rms_model=0.40), mask, 200)
     assert ok is True and rec["skipped"] == "masks agree"
     assert abs(rec["rms_gain"] - 0.20) < 1e-9
 
     # ...a 1.5% raw gain does not (the LW3/OC3 tell): the model explains nothing visible
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(rms0=0.407, rms_model=0.401), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(rms0=0.407, rms_model=0.401), mask, 200)
     assert ok is False and "visible" in rec["why"]
-    assert rec["rms_gain"] < fo.NONGRAV_MIN_RMS_GAIN
+    assert rec["rms_gain"] < ngdiscover.NONGRAV_MIN_RMS_GAIN
 
     # the same collapse on a RADAR object records without vetoing (2003 HM: the real signal
     # is raw-invisible until the joint solve pulls A2 up): the radar joint decides
     ctx_radar = {"ev": _Ev(), "meta": {"radar": [{"kind": "delay"}]}}
-    rec, ok = fo._ng_mask_recheck(ctx_radar, _sel2(rms0=0.407, rms_model=0.401), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx_radar, _sel2(rms0=0.407, rms_model=0.401), mask, 200)
     assert ok is True and rec["veto_suppressed"] == "radar pending"
 
     # Phase A: gravity rejects obs 0 and the model cannot hold it either (5 sigma -- the
@@ -444,26 +445,26 @@ def test_mask_recheck_skip_paths_and_arithmetic(monkeypatch):
         return 0
     monkeypatch.setattr(ae, "auto_reject_within_arc", _drop_one)
     _queues(build=[{"chi2": 140.0}], refine=[{"chi2": 128.0}])
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
     assert ok is False and "mask" in rec["why"]
     assert rec["disputed"] == 1 and rec["disputed_kept"] == 0
-    assert rec["dbic"] < fo.NONGRAV_BIC_MARGIN
+    assert rec["dbic"] < ngdiscover.NONGRAV_BIC_MARGIN
 
     # Phase A passes on shared data -> the visibility floor reads the Phase A refits
     _queues(build=[{"chi2": 140.0, "rms": 0.50}], refine=[{"chi2": 120.0, "rms": 0.40}])
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
     assert ok is True
     assert abs(rec["dbic"] - (20.0 - math.log(18.0))) < 1e-3   # record rounds to 3dp
     assert abs(rec["rms_gain"] - 0.20) < 1e-9
 
     # ...and vetoes there too when the raw gain is invisible even though the dBIC clears
     _queues(build=[{"chi2": 140.0, "rms": 0.402}], refine=[{"chi2": 120.0, "rms": 0.400}])
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
-    assert ok is False and "visible" in rec["why"] and rec["dbic"] >= fo.NONGRAV_BIC_MARGIN
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0])), mask, 200)
+    assert ok is False and "visible" in rec["why"] and rec["dbic"] >= ngdiscover.NONGRAV_BIC_MARGIN
 
     # a disputed obs the model holds stays in evidence -> comparison equals the retest,
     # and the floor then reads the retest numbers (the BN4 routing)
-    rec, ok = fo._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0], bad=0.1)), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck(ctx, _sel2(_ModelFit(bad_at=[0], bad=0.1)), mask, 200)
     assert ok is True and rec["skipped"] == "model holds every disputed obs"
     assert rec["disputed"] == 1 and rec["disputed_kept"] == 1 and rec["rms_gain"] == 0.2
 
@@ -471,7 +472,7 @@ def test_mask_recheck_skip_paths_and_arithmetic(monkeypatch):
     class _BadEv:
         def fit(self, *a, **k):
             raise RuntimeError("boom")
-    rec, ok = fo._ng_mask_recheck({"ev": _BadEv()}, _sel2(), mask, 200)
+    rec, ok = ngdiscover._ng_mask_recheck({"ev": _BadEv()}, _sel2(), mask, 200)
     assert ok is True and rec["skipped"].startswith("RuntimeError")
 
 
@@ -541,7 +542,7 @@ def test_delivered_verification_chapters(monkeypatch):
         ev = _Ev(); ev.rms_g = ev_rms_g
         f = _F(ev, jk=jk)
         monkeypatch.setattr(fo, "_make_ng_residual", _fake_factory(chi2_grav))
-        out = fo._delivered_verification(f, radar or [], verbose=False)
+        out = ngdiscover._delivered_verification(f, radar or [], verbose=False)
         ver = f.nongrav_discovery["asteroid"].get("verification") or {}
         return out is f, ver
 
@@ -561,12 +562,12 @@ def test_delivered_verification_chapters(monkeypatch):
     # ...sign survives -> pass, with all three chapters on record
     kept, ver = run(60.0, jk={"A2": {"assessed": True, "spans_zero": False, "z": 9.0}})
     assert kept and ver["verdict"] == "pass"
-    assert ver["necessity"]["dbic"] > fo.NONGRAV_BIC_MARGIN and ver["significance"]["z_joint"] > 6
+    assert ver["necessity"]["dbic"] > ngdiscover.NONGRAV_BIC_MARGIN and ver["significance"]["z_joint"] > 6
     # unassessable jackknife is recorded, never a veto
     kept, ver = run(60.0, jk={})
     assert kept and ver["robustness"] == {"not_assessed": True}
     # overwhelming margin (dBIC >= 4x): the jackknife is not even consulted
-    kept, ver = run(20.0 + 4 * fo.NONGRAV_BIC_MARGIN + ln + 1.0, jk="BOOM")
+    kept, ver = run(20.0 + 4 * ngdiscover.NONGRAV_BIC_MARGIN + ln + 1.0, jk="BOOM")
     assert kept and "skipped" in ver["robustness"] and ver["verdict"] == "pass"
 
 
@@ -604,7 +605,7 @@ def test_delivered_verification_fails_loud(monkeypatch):
 
     monkeypatch.setattr(fo, "_make_ng_residual", boom)
     f = _F()
-    out = fo._delivered_verification(f, [], verbose=False)
+    out = ngdiscover._delivered_verification(f, [], verbose=False)
     assert out is f                                        # the model is still delivered...
     ver = f.nongrav_discovery["asteroid"]["verification"]
     assert "RuntimeError: synthetic gate bug" in ver["error"]   # ...but the hole is on record
@@ -629,7 +630,7 @@ def test_keep_better_gravity_fails_loud():
 
     info = {}
     fit = _Fit()
-    out = fo._keep_better_gravity({"ev": _Ev()}, fit,
+    out = ngdiscover._keep_better_gravity({"ev": _Ev()}, fit,
                                   {"grav_floor_state": np.zeros(6)}, info)
     assert out is fit
     assert "RuntimeError: polish exploded" in info["kept_better_gravity"]["error"]

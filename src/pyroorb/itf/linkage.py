@@ -62,7 +62,8 @@ import re
 
 from pyroorb.packing import pack, unpack, unpack_comet
 
-from .obs80_fields import obs_unique_id
+from . import tracknames
+from .obs80_fields import is_companion, obs_unique_id
 from .opp_profile import obs_night_ordinal
 
 MAX_LINKAGE_IDS = 50           # find_orb's cap (elem_out.cpp MAX_LINKAGE_IDS)
@@ -352,6 +353,19 @@ def db_trksubs(rows):
     return out
 
 
+def result_trksubs(result):
+    """:func:`db_trksubs` of a search result's lines, its seed's included: what any caller rebuilding
+    the document from ``result.itf_obs80`` must pass as ``trksubs``.  A linked result
+    carries the map; a possible does not, so its registry (which banked every fitted
+    candidate row) answers for the same lines."""
+    ids = {obs_unique_id(l) for text in ("itf_obs80", "combined_obs80")
+           for l in (getattr(result, text, "") or "").splitlines() if l.strip()}
+    reg = getattr(result, "registry", None)
+    out = reg.trksubs(ids) if reg is not None and hasattr(reg, "trksubs") else {}
+    out.update(getattr(result, "itf_trksubs", None) or {})
+    return out
+
+
 def collect_ids(astrometry, trksubs=None):
     """Split an OBS80 blob into (designations, trksub_triples, neocp).
 
@@ -375,10 +389,13 @@ def collect_ids(astrometry, trksubs=None):
     its columns 6-12, so the document names the tracklet as the database does.
     """
     trksubs = trksubs or {}
+    # The second line of a satellite or roving record repeats its observation; it is no
+    # tracklet of its own, and its own id is in no name map.
     # Sort with the col-13 discovery asterisk neutralized: it sits BEFORE the
     # date columns, so a flagged line would otherwise sort after every
     # unflagged line of its trksub and land in the wrong night group.
-    lines = sorted((l for l in astrometry.splitlines() if l.strip()),
+    lines = sorted((l for l in astrometry.splitlines()
+                    if l.strip() and not is_companion(obs_unique_id(l))),
                    key=lambda l: l[:12] + " " + l[13:])
     designations = []
     triples = []
@@ -401,7 +418,8 @@ def collect_ids(astrometry, trksubs=None):
             if desig not in designations:
                 designations.append(desig)
         else:
-            trk = trksubs.get(obs_unique_id(line)) or trk
+            if not tracknames.is_neocp_line(line):
+                trk = trksubs.get(obs_unique_id(line)) or trk
             if (trk != old_trk or stn != old_stn
                     or old_day is None or day > old_day + 0.5):
                 triples.append([trk, line[15:32].strip(), stn])
@@ -608,7 +626,7 @@ def signed_document(doc_or_draft, name, email, comment=None):
 
 
 def build_linkage(combined_astrometry, cfg, primary_desigs=(), itf_obs_out="",
-                  co_credit=None, fit=None, trksubs=None):
+                  co_credit=None, fit=None, trksubs=None, lookup=None):
     """The submission document for a found linkage, or ``(None, reason)``.
 
     ``combined_astrometry``: the full accepted OBS80 blob (published + ITF).
@@ -618,9 +636,15 @@ def build_linkage(combined_astrometry, cfg, primary_desigs=(), itf_obs_out="",
     MPC no-resubmitted-DESDES rule.  ``fit``: the orbit the linkage was
     judged on; its elements ride in the link's optional ``orbit`` block
     (:func:`orbit_section`).  ``trksubs``: the database trksub of each ITF line
-    (:func:`db_trksubs`), which names its tracklet in place of columns 6-12.
+    (:func:`db_trksubs`), which names its tracklet in place of columns 6-12; a tracklet it
+    leaves out is looked up (:func:`tracknames.name_tracklets`; ``lookup`` replaces the
+    database, for tests).  One that cannot be named marks the link (``tracknames.MARK``):
+    the caller shows ``tracknames.caution``, and :func:`submit_linkage` refuses the document
+    until a person accepts the printed name (``tracknames.accept_printed_names``).
     Returns ``(linkage_dict, None)`` on success.
     """
+    trksubs, unnamed = tracknames.name_tracklets(combined_astrometry, trksubs,
+                                                 known=primary_desigs, fit=fit, lookup=lookup)
     designations, triples, neocp = collect_ids(combined_astrometry, trksubs)
 
     # A comet/interstellar designation is refused OUTRIGHT, ahead of the shape
@@ -662,6 +686,9 @@ def build_linkage(combined_astrometry, cfg, primary_desigs=(), itf_obs_out="",
         link["designations"] = designations
     if triples:
         link["trksubs"] = triples
+    unnamed = [n for n in unnamed if n in {t[0] for t in triples}]
+    if unnamed:
+        link[tracknames.MARK] = unnamed
     if neocp:
         link["identification_type"] = "neocp"
     if fit is not None:
@@ -1043,6 +1070,10 @@ def submit_linkage(doc, cfg, do_submit=False, log=print, trkid_map=None, dedup=T
     log(json.dumps(doc, indent=2))
     if not really:
         return False, "dry-run (submission disabled)", None
+    unnamed = tracknames.unnamed(doc)
+    if unnamed:
+        log(f"NOT SUBMITTED: {tracknames.caution(unnamed)}")
+        return False, f"not submitted: {tracknames.caution(unnamed)}", None
     short = None if verbatim else short_link(doc)
     if short:
         log(f"NOT SUBMITTED: {short}")

@@ -16,14 +16,14 @@ import numpy as np
 from astropy.time import Time
 
 import pyroorb.nongrav as _ngm          # SRP1AU + the AMR find_orb reports for its SRP model
-from pyroorb.fit_object import _nongrav_asteroids_gate as _ng_ast_gate
+from pyroorb.ngdiscover import (_nongrav_asteroids_gate as _ng_ast_gate,
+                                discover_nongrav_after_field)
 from pyroorb.fit_object import (fit_orbit, fetch_mpc_seed, refine_asteroids, refine_nongrav,
-                        refine_perturbers, refit_constrained,
-                        discover_nongrav_after_field)
+                        refine_perturbers, refit_constrained)
 from pyroorb.obs_sources import (load_obscodes, fetch_observations, pop_unknown_obscodes,
                          fetch_combined, ensure_unpacked, read_obs_file, _group_by_designation,
                          fetch_failure_message)
-from pyroorb.guards import is_pluto, _pluto_candidates, PLUTO_BAN_MSG
+from pyroorb.guards import is_pluto, requests_pluto, PLUTO_NOTE
 from pyroorb.itf.verdict import SearchVerdict
 from pyroorb.obs80 import pack_designation
 from pyroorb.orbit_common import OPP_GAP_DAYS
@@ -32,7 +32,7 @@ from pyroorb.orbit_common import OPP_GAP_DAYS
 # files as a non-match would be the worst kind of divergence. Old names kept for callers/tests.
 from pyroorb.ident_check import MPC_MIN_RETENTION, examine_or_no
 _examine_or_no = examine_or_no
-from pyroorb import presentation
+from pyroorb import presentation, yarkovsky
 
 # The ident-check / batch drivers re-invoke the CLI in child processes (subprocess isolation
 # with a hard timeout). A child runs the package module, never a file path: running a file from
@@ -717,7 +717,10 @@ def _print_linkage(fit, do_submit=False):
         print(f"  no linkage: {err}")
         return
     print(f"  {'clean identification' if verdict['clean'] else verdict['reason']}")
-    for c in verdict["cautions"]:
+    from pyroorb.itf import tracknames
+    unnamed = tracknames.unnamed(doc)
+    cautions = list(verdict["cautions"]) + ([tracknames.caution(unnamed)] if unnamed else [])
+    for c in cautions:
         print(f"  CAUTION: {c}")
     for n in verdict.get("notes") or ():
         print(f"  NOTE: {n}")
@@ -741,8 +744,9 @@ def _print_linkage(fit, do_submit=False):
         print("  NOT transmitted: "
               + why.get(verdict.get("code"), "the engine does not back this identification"))
         return
-    if do_submit and verdict["cautions"]:
+    if do_submit and cautions:
         print("  -- transmitting anyway (--linkage-submit was given explicitly)")
+    doc = tracknames.accept_printed_names(doc)       # the caution is printed above
     submit_linkage(doc, ItfConfig(submit=do_submit), do_submit=do_submit)
 
 
@@ -1114,12 +1118,6 @@ def main():
     desigs = [a for a in args
               if a not in ("--force", "--finite-diff", "--ephem", "--asteroids",
                            "--no-mpc-seed")] or ["2023 QJ3"]
-    # Pluto ban (early, by typed designation): it is a DE440 perturber and cannot be
-    # fit unperturbed by itself. A self-identifying-by-number paste/fetch is caught
-    # again inside fit_orbit; this just skips the network for an obvious 'Pluto'/134340.
-    if any(is_pluto(d) for d in desigs):
-        print(PLUTO_BAN_MSG, file=sys.stderr)
-        sys.exit(2)
     obscodes = load_obscodes()
     # Defaults to ADES (modern; per-obs rmsRA/rmsDec); OBS80 only as fallback.
     obs, meta = fetch_observations(desigs, obscodes)
@@ -1133,11 +1131,11 @@ def main():
     if _fmsg:
         print(f"ERROR: {_fmsg}", file=sys.stderr)
         sys.exit(3)
-    # Second Pluto gate: the fetched obs may self-identify as 134340 even when the box
-    # didn't say 'Pluto' (an odd MPC round-trip). Ban it again before any fit work.
-    if any(is_pluto(c) for c in _pluto_candidates(meta=meta, obs=obs)):
-        print(PLUTO_BAN_MSG, file=sys.stderr)
-        sys.exit(2)
+    # Pluto (typed, or obs that self-identify as 134340) is never fitted: fit_orbit returns
+    # DE440's own orbit with the residuals against it, and no published orbit is fetched.
+    is_ephemeris = requests_pluto(meta=meta, obs=obs) or any(is_pluto(d) for d in desigs)
+    if is_ephemeris:
+        print(PLUTO_NOTE, file=sys.stderr)
     _unknown = pop_unknown_obscodes()
     if _unknown:
         codes = ", ".join(f"{c} ({n})" for c, n in sorted(_unknown.items()))
@@ -1171,7 +1169,8 @@ def main():
                     auto_center=(False if no_auto_center else None),
                     # the planetocentric path ignores the MPC seed (MPC has no heliocentric
                     # orbit for a satellite); skip the needless network fetch when --center is set.
-                    mpc_seed=(None if center else fetch_mpc_seed(obs, meta, verbose)))
+                    mpc_seed=(None if center or is_ephemeris
+                              else fetch_mpc_seed(obs, meta, verbose)))
     # fit_orbit runs auto-detect internally (on by default); pick up a detected satellite center
     # so the planetocentric report prints below.
     if center is None:
@@ -1207,8 +1206,7 @@ def main():
         # true minimum instead of stopping short, and (2) the RATIONAL profile-likelihood sigma
         # (Delta-chi2=1), which flags a degenerate/unconstrained coefficient instead of a fake tight one.
         fit = refine_nongrav(fit, nongrav_model, verbose=True, profile_sigmas=True,
-                             asteroids=_ng_ast_gate(fit),
-                             radial_seed_all=True)
+                             asteroids=_ng_ast_gate(fit))
     if constrain_spec:
         cons = {}
         for tok in constrain_spec.replace(";", ",").split(","):
@@ -1225,7 +1223,10 @@ def main():
     print(f"fit      : RMS = {fit.rms_residual():.3f}\"  (normalized {fit.rms_normalized():.2f}σ)  "
           f"n_resids={fit.n_resids()}  uncert={'/'.join(sorted(nsrc))}"
           + (f"  debiased {fit.n_debiased()}/{fit.n_total_observations()}" if fit.n_debiased() else ""))
-    print(f"           force model {fit.force_model}, IOD {fit.iod_method}, seed score {fit.seed_d:.2f}")
+    if fit.ephemeris_body:
+        print(f"           orbit: {fit.force_model}")
+    else:
+        print(f"           force model {fit.force_model}, IOD {fit.iod_method}, seed score {fit.seed_d:.2f}")
     if not fit.converged:
         print("    ⚠ final LM stopped at its iteration cap, not at a minimum -- the elements "
               "are a mid-iteration state and the sigmas are not formal uncertainties")
@@ -1244,9 +1245,17 @@ def main():
             if abs(hi - lo) > 0.15 * max(hi, lo, 1e-300):     # genuinely asymmetric
                 return f"+{hi:.1e} / -{lo:.1e}"
             return f"± {max(lo, hi):.1e}"
-        ps = "  ".join(f"{nm} = {fit.nongrav_params[nm]:+.3e} {_err(nm)}"
+        ps = "  ".join(f"{nm} = {fit.nongrav_params[nm]:+.1f} d {_err(nm)}" if nm == "DT" else
+                       f"{nm} = {fit.nongrav_params[nm]:+.3e} {_err(nm)}"
                        for nm in fit.nongrav_params)
         print(f"nongrav  : model {fit.nongrav_model} (au/day²)  {ps}")
+        note = yarkovsky.label(fit.nongrav_model, fit.nongrav_params, fit.absolute_magnitude()[0],
+                               fit.nongrav_discovery)
+        if note:
+            print(f"    {note}")
+        fixed = (fit.nongrav_discovery or {}).get("fixed")
+        if fixed and fixed["model"] == fit.nongrav_model:
+            print(f"    model fixed in advance for this object, not discovered: {fixed['reason']}")
         # AMR: find_orb prints the implied area/mass ratio on the elements' Epoch line for its
         # 1-parameter SRP model ONLY ("AMR 0.034 m^2/kg", elem_out.cpp) -- same rule here, so
         # nothing is claimed for srp2/srp3, whose radial term is not the whole photon push.
@@ -1283,6 +1292,10 @@ def main():
                 print("    jackknife: not enough tracklets to assess robustness")
         if fit.nongrav_warning:                       # advisory only -- the model was still fitted
             print(f"    ⚠ {fit.nongrav_warning}")
+    else:
+        fixed = (fit.nongrav_discovery or {}).get("fixed")
+        if fixed and fixed["model"] == "gravity":
+            print(f"nongrav  : none, fixed in advance for this object: {fixed['reason']}")
     if fit.constraints:
         print("constr   : held fixed -> "
               + "  ".join(f"{k}={v:g}" for k, v in fit.constraints.items())
@@ -1354,15 +1367,21 @@ def main():
         _rem = hyperbolic.inbound_reminder(el, sg["e"], fit.epoch_tdb)
         if _rem:
             print(f"note     : {_rem['text']}")
-    print("\nelements (value ± 1σ):")
+    # an ephemeris body's orbit was not fitted: it has no sigmas and no covariance to print
+    print("\nelements (the ephemeris, no uncertainty):" if fit.ephemeris_body
+          else "\nelements (value ± 1σ):")
     for r in presentation.ELEM_ROWS:
         val, sig = el[r["name"]], sg[r["name"]]
+        if fit.ephemeris_body:
+            print(f"  {r['cli']} = {val:14.6f} {r['unit']}")
+            continue
         if presentation.safe(val) is None and el["e"] > 1.0:
             print(f"  {r['cli']} = {'undefined':>14s}   (an unbound orbit has no {r['web']})")
             continue
         print(f"  {r['cli']} = {val:14.6f} ± {sig:.6f} {r['unit']}")
-    print(f"\ncovariance (elements) is {fit.covariance_matrix().shape} matrix; "
-          f"correlation(a,e) = {fit.correlation_matrix()[0,1]:+.3f}")
+    if not fit.ephemeris_body:
+        print(f"\ncovariance (elements) is {fit.covariance_matrix().shape} matrix; "
+              f"correlation(a,e) = {fit.correlation_matrix()[0,1]:+.3f}")
 
     if out_format:
         from pyroorb import egress

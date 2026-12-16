@@ -1059,6 +1059,20 @@ def link_lines(link):
 #   tracklet within GUARD_MISS_SIGMAS of it (floor GUARD_MISS_FLOOR_ARCSEC), from >= 2
 #   observations.
 #
+# At THREE nights the leave-out objects only where it can judge, once a link scorer has
+# judged the linkage: two nights rarely predict the third to 10", so a looser prediction is
+# no verdict, not a refusal (:func:`leaveout_silent`).  Measured on 147 two-night seeds
+# searched with and without the object's own tracklets in the index: the leave-out as a
+# refusal confirmed 0 of 15 true three-night links (predictions 14-210" wide on the seven
+# spanning under 9 days), while all 10 false ones spanned 26-60 days (the arc cap) and
+# scored 0.90-1.00 on the mislinkage model against <= 0.005 for the nine true ones inside
+# the cap.  Left to the scorers, 9 of the 15 true links carry no warning and none of the 10
+# false.  One bad measurement in the seed can make the scorers object to a true link (an
+# observation 3.2 sigma off, under the fit's rejection limit, took one from 0.001 to 0.31):
+# they are asked again without the one own observation the fit gains most from leaving out
+# (:func:`set_aside_own`), which cleared 3 of 9 true links they objected to and none of the
+# 10 false (every one still >= 0.91).
+#
 # Why not at 4+ nights: on 95 saved hand-offs the leave-out kept 27 of 44 true 4+ night
 # linkages where the MPC minimums and the fit's residual verdict kept 40, for ONE chimera
 # those let through (and perhaps not even that: its "foreign" tracklet sits ~3" from the
@@ -1080,6 +1094,11 @@ GUARD_MISS_SIGMAS = 2.0
 GUARD_MISS_FLOOR_ARCSEC = 1.5
 #: one station's observations closer than this (days) are one tracklet (:func:`guard_units`)
 GUARD_NIGHT_GAP_DAYS = 0.5
+#: the longest own arc (observations) :func:`set_aside_own` tries one removal at a time
+SET_ASIDE_MAX_OWN = 40
+#: digest2 NEO score (no-id) a linked tracklet needs when its leave-out prediction is too
+#: loose to judge (:func:`chimera_guard`, ``scored``)
+GUARD_MIN_NEO_SCORE = 15.0
 
 
 def _guard_lines(text):
@@ -1187,11 +1206,56 @@ def _leaveout_why(m):
             f"max({GUARD_MISS_FLOOR_ARCSEC:g}\", {GUARD_MISS_SIGMAS:g} x 1-sigma {smaj:.1f}\"))")
 
 
-def chimera_guard(combined, unit_text, obscodes, what="ITF tracklet"):
+def leaveout_silent(m):
+    """True when the leave-out of one tracklet says nothing either way: its prediction is
+    looser than ``GUARD_MAX_SIGMA_ARCSEC``, so the rest of the linkage can neither confirm
+    the tracklet nor miss it.  A single observation is judged by its position alone."""
+    smaj, miss = m.get("smaj"), m.get("miss")
+    if smaj is None or miss is None or m.get("error"):
+        return False
+    return smaj > GUARD_MAX_SIGMA_ARCSEC
+
+
+def _leaveout_position_ok(m):
+    """A tight prediction met in position (the rate of a single observation is not asked)."""
+    smaj, miss = m.get("smaj"), m.get("miss")
+    if smaj is None or miss is None or m.get("error"):
+        return False
+    return smaj <= GUARD_MAX_SIGMA_ARCSEC and miss <= max(GUARD_MISS_FLOOR_ARCSEC,
+                                                           GUARD_MISS_SIGMAS * smaj)
+
+
+def unit_neo_score(unit_lines, obscodes):
+    """digest2's NEO score (the no-id flavour the NEOCP posts) of one tracklet, or None when
+    digest2 cannot score it."""
+    try:
+        from pyroorb import d2score
+        from pyroorb.obs_sources import read_obs_file
+        obs, _fmt = read_obs_file("\n".join(unit_lines) + "\n", obscodes, in_format="obs80")
+        sc = d2score.scores(obs) if obs else None
+        v = ((sc or {}).get("noid_scores") or {}).get("NEO")
+        return None if v is None else float(v)
+    except Exception:                                        # noqa: BLE001 -- no score
+        return None
+
+
+def chimera_guard(combined, unit_text, obscodes, what="ITF tracklet", scored=False,
+                  own_lines=None, passed=None):
     """``(ok, why)`` of the 2-3 night chimera guard: the arc caps on ``combined`` (all the
     linked astrometry), then the relaxed leave-out (``leaveout.measure``) on every tracklet
     of ``unit_text``.  Callers ask :func:`chimera_warnings`, which asks this only of 1-3
-    night linkages."""
+    night linkages.
+
+    ``scored`` -- the link scorers judge this linkage too (:func:`chimera_warnings`: a
+    three-night single-tracklet find).  The leave-out then objects only where it can judge:
+    a tracklet whose prediction is tight and which misses it.  A single observation that
+    sits where it is predicted is passed over, and so is a tracklet whose prediction is too
+    loose to judge (:func:`leaveout_silent`) -- a LINKED one (not in ``own_lines``, the
+    object's own arc) only when digest2 gives it a NEO score of ``GUARD_MIN_NEO_SCORE`` or
+    more: a tracklet picked up by chance is a main-belt one (9 of 10 false partners scored
+    under 15, median 2.4, against 7 of 236 true ones).  ``passed`` receives the reason each
+    passed-over tracklet would have been refused for: the caller holds the scorers to their
+    stricter bar then, and refuses when they give no verdict."""
     from . import leaveout
     if not (combined or "").strip() or not (unit_text or "").strip():
         return False, "no linked astrometry to judge"
@@ -1201,10 +1265,25 @@ def chimera_guard(combined, unit_text, obscodes, what="ITF tracklet"):
     units = guard_units(unit_text)
     if not units:
         return False, f"no {what} to judge"
+    own = set(_guard_lines("\n".join(own_lines))) if own_lines else set()
     for u in units:
         m = leaveout.measure(u, combined, obscodes)
+        stn, jd = u[0][77:80].strip(), _line_jd(u[0])
+        if scored and _leaveout_position_ok(m) and m.get("n_min", 2) < 2:
+            continue
+        if scored and leaveout_silent(m):
+            why = f"the {what} ({stn}, {_ut_label(jd)}) {_leaveout_why(m)}"
+            if not all(ln in own for ln in u):
+                neo = unit_neo_score(u, obscodes)
+                if neo is None or neo < GUARD_MIN_NEO_SCORE:
+                    return False, why + (
+                        "; digest2 gives it no NEO score" if neo is None else
+                        f"; its digest2 NEO score is {neo:.0f} (a tracklet the rest cannot "
+                        f"predict must score {GUARD_MIN_NEO_SCORE:g} or more)")
+            if passed is not None:
+                passed.append(why)
+            continue
         if not leaveout_confirmed(m):
-            stn, jd = u[0][77:80].strip(), _line_jd(u[0])
             return False, f"the {what} ({stn}, {_ut_label(jd)}) {_leaveout_why(m)}"
     return True, None
 
@@ -1233,13 +1312,78 @@ def not_run(warning):
     return str(warning).startswith(CHECK_NOT_RUN)
 
 
-def chimera_warnings(combined, unit_text, obscodes, what="ITF tracklet", unvouched=False):
+def set_aside_own(combined, own_lines, obscodes, max_sec=20.0):
+    """``combined`` without the ONE observation of ``own_lines`` (the object's own arc, never
+    a linked tracklet) whose removal lowers the joint fit's normalized rms most, or None when
+    no removal qualifies.  A removal qualifies when the linkage keeps its night count and the
+    fit of the rest keeps every observation.  A satellite observation leaves with its second
+    line."""
+    from .fitter import fit_astrometry
+    lines = _guard_lines(combined)
+    own = set(_guard_lines("\n".join(own_lines) if not isinstance(own_lines, str) else own_lines))
+    if not own or len(own) > SET_ASIDE_MAX_OWN:
+        return None
+    nights = linkage_shape(combined)[0]
+    best = None
+    for k, ln in enumerate(lines):
+        if ln not in own or _is_position_record(ln):
+            continue
+        end = k + 2 if k + 1 < len(lines) and _is_position_record(lines[k + 1]) else k + 1
+        rest = "\n".join(lines[:k] + lines[end:]) + "\n"
+        if linkage_shape(rest)[0] != nights:
+            continue
+        tr = fit_astrometry(rest, obscodes, max_sec=max_sec)
+        if not tr.ok or tr.fit is None or tr.used < tr.count:
+            continue
+        rms_n = float(tr.fit.rms_normalized())
+        if best is None or rms_n < best[0]:
+            best = (rms_n, rest)
+    return best[1] if best else None
+
+
+def _scorer_verdict(combined, obscodes, own_lines=None, unvouched=False):
+    """``(objections, failed, verdicts)`` of the link scorers on ``combined``.  When they
+    object and ``own_lines`` names the object's own arc, they are asked once more without
+    the one own observation the fit gains most from leaving out (:func:`set_aside_own`): a
+    linkage they then score clean carries no objection.  ``unvouched`` -- a tracklet of the
+    linkage has no other judge: each scorer answers by its stricter bar
+    (:func:`itf.linkscore.judge`)."""
+    from . import linkscore
+    verdicts = []
+    objections, failed = linkscore.judge(combined, obscodes, verdicts=verdicts,
+                                         unvouched=unvouched)
+    if objections and own_lines and not failed:
+        try:
+            reduced = set_aside_own(combined, own_lines, obscodes)
+            if reduced is not None:
+                again = []
+                o2, f2 = linkscore.judge(reduced, obscodes, verdicts=again,
+                                         unvouched=unvouched)
+                if again and not o2 and not f2:
+                    objections = []
+        except Exception:                                    # noqa: BLE001 -- the objection stands
+            pass
+    return objections, failed, verdicts
+
+
+def chimera_warnings(combined, unit_text, obscodes, what="ITF tracklet", unvouched=False,
+                     own_lines=None):
     """The chimera WARNINGS on a linkage (a list, empty when nothing objects), one rule
     for every surface:
 
     * 1-2 nights: the 2-3 night chimera guard (:func:`chimera_guard`);
-    * 3 nights: the guard AND the link scorers (:mod:`itf.linkscore`);
+    * 3 nights: the guard AND the link scorers (:mod:`itf.linkscore`).  For a
+      single-tracklet find (``own_lines`` given) the leave-out objects only where it can
+      judge: two nights rarely predict a third to 10", so a tracklet with a looser
+      prediction is passed over (``chimera_guard(scored=True)``) when it looks like a
+      near-Earth object's (digest2), and the scorers then answer by their stricter bar;
+      with no scorer's verdict its refusal stands;
     * 4+ nights: the link scorers alone -- the search's own gates judge the rest.
+
+    ``own_lines`` -- the object's own arc, when one bad measurement in it should not read
+    as a link doubt (a single-tracklet find's seed): a scorer's objection is asked again
+    without the one own observation the fit gains most from leaving out
+    (:func:`_scorer_verdict`).
 
     ``unvouched`` -- no search gate judged this linkage (the single-tracklet search's link,
     which rides in the regular search's seed).  At 4+ nights the scorers judge it alone, as
@@ -1254,23 +1398,25 @@ def chimera_warnings(combined, unit_text, obscodes, what="ITF tracklet", unvouch
     warning.  A warning is shown with the linkage and acknowledged before a person submits;
     it never refuses the linkage by itself."""
     nights, _arc = linkage_shape(combined)
-    out = []
+    out, verdicts, failed = [], [], []
 
-    def guard():
+    passed = []
+    if nights <= 3:
         try:
-            ok, why = chimera_guard(combined, unit_text, obscodes, what=what)
+            ok, why = chimera_guard(combined, unit_text, obscodes, what=what,
+                                    scored=nights == 3 and bool(own_lines),
+                                    own_lines=own_lines, passed=passed)
         except Exception as ex:                              # noqa: BLE001 -- unconfirmed
             out.append(CHECK_NOT_RUN + f"the 2-3 night chimera guard ({type(ex).__name__})")
         else:
             if not ok:
                 out.append(CHIMERA_GUARD_WARNING + str(why))
-
-    if nights <= 3:
-        guard()
     if nights >= 3:
-        from . import linkscore
-        verdicts = []
-        objections, failed = linkscore.judge(combined, obscodes, verdicts=verdicts)
+        objections, failed, verdicts = _scorer_verdict(combined, obscodes, own_lines,
+                                                       unvouched=bool(passed))
+        if passed and (failed or not verdicts):
+            # nothing judged the tracklet the leave-out passed over: its refusal stands
+            out.append(CHIMERA_GUARD_WARNING + passed[0])
         out += [CHIMERA_WARNING + w for w in objections]
         out += [CHECK_NOT_RUN + w for w in failed]
         if nights > 3 and unvouched and not verdicts and not failed:
@@ -1316,11 +1462,13 @@ def chimera_warnings_short_seed(seed_text, itf_text, obscodes, core_text=None):
     combined = "\n".join(_guard_lines(seed_text) + _guard_lines(itf_text)) + "\n"
     core = _guard_lines(core_text)
     whole_is_core = bool(core) and set(core) == set(_guard_lines(itf_text))
+    own = _guard_lines(seed_text)
     out = chimera_warnings(combined, combined, obscodes, what="tracklet",
-                           unvouched=whole_is_core)
+                           unvouched=whole_is_core, own_lines=own)
     if core and not whole_is_core:
-        first = "\n".join(_guard_lines(seed_text) + core) + "\n"
-        for w in chimera_warnings(first, first, obscodes, what="tracklet", unvouched=True):
+        first = "\n".join(own + core) + "\n"
+        for w in chimera_warnings(first, first, obscodes, what="tracklet", unvouched=True,
+                                  own_lines=own):
             if w not in out:
                 out.append(w)
     return out

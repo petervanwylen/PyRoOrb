@@ -106,6 +106,21 @@ def test_the_main_page_carries_the_add_on_links_scripts_and_styles(served):
     assert html.index("fakeLink") > html.index('id="toolsMenu"')
 
 
+def test_a_section_goes_below_the_links_without_one():
+    def link(i, **kw):
+        return addons.MenuLink(id=i, href="/" + i, label=i, **kw)
+    addons.set_for_tests([addons.WebAddon(name="s", menu=[
+        link("a", section="See & learn"), link("b"), link("c", section="See & learn"),
+        link("d", section="Empty", visible=lambda: False)])])
+    try:
+        html = addons.menu_html()
+    finally:
+        addons.set_for_tests(None)
+    order = [html.index(s) for s in ('id="b"', "See &amp; learn</div>", 'id="a"', 'id="c"')]
+    assert order == sorted(order)
+    assert html.count("menusection") == 1 and "Empty" not in html
+
+
 def test_a_hidden_link_and_no_add_ons_leave_no_trace(tmp_path):
     addon, _ = _fake(tmp_path, visible=False)
     addons.set_for_tests([addon])

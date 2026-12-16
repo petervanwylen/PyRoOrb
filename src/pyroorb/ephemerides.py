@@ -71,8 +71,8 @@ def _nongrav_pair(fit):
     params = getattr(fit, "nongrav_params", None) or {}
     try:
         import pyroorb.nongrav as ng
-        A = [float(params.get(ng.A_AXES[ax], 0.0)) for ax in range(3)]
-        if not any(A):
+        A = ng.vector_of(params)
+        if not any(A[:3]):
             return None
         return A, ng.model(model)["gr"]
     except Exception:
@@ -86,9 +86,9 @@ def linear_parameters(fit, nongrav=True):
     A non-gravitational fit propagated with its force (`nongrav` True) is uncertain in its
     free A coefficients as well as its state, and the two are correlated: an uncertain
     acceleration spreads the orbit further the longer it acts. So the parameters are the six
-    state components then the free A axes (`free_idx`, 0/1/2 = A1/A2/A3, fit order), and
+    state components then the free A axes (`free_idx`, 0/1/2/3 = A1/A2/A3/DT, fit order), and
     `cov` is the fit's full parameter covariance over them (`FittedOrbit.parameter_covariance`,
-    au/day^2 for the A rows). Otherwise -- a gravity fit, or the same state propagated without
+    au/day^2 for the A rows, days for DT). Otherwise -- a gravity fit, or the same state propagated without
     its force -- the six state components and the state covariance (`pair` None, `free_idx`
     empty). `pair` is `_nongrav_pair(fit)`, the (A, gr) the propagators take."""
     pair = _nongrav_pair(fit) if nongrav else None

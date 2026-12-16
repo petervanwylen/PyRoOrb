@@ -1,5 +1,5 @@
-"""Unit tests for the self-perturbing-asteroid guard (the "+16ast" analogue of the
-Pluto ban).
+"""Unit tests for the self-perturbing-asteroid guard (the "+16ast" analogue of Pluto's
+ephemeris orbit).
 
 The 16 massive main-belt asteroids in the sb441-n16 perturber kernel ARE the bodies
 the +16ast force model adds. If the object being fit is itself one of those 16, turning

@@ -148,8 +148,8 @@ def test_a_tracklet_the_profile_cannot_seed_is_refused_through_the_profile():
     assert len(tr) == 7 and (tr[-1]["jd_utc"] - tr[0]["jd_utc"]) * 1440.0 < 10.0
     mask = np.asarray(fit._mask, bool)
     sub = [o for o, k in zip(fit._obs, mask) if k]
-    sig = np.column_stack([np.asarray(fit._ctx["sigma_ra"])[mask],
-                           np.asarray(fit._ctx["sigma_dec"])[mask]])
+    sig = np.column_stack([np.asarray(fit._ctx["ev"].sig_ra)[mask],
+                           np.asarray(fit._ctx["ev"].sig_dec)[mask]])
     cold = rangescan.verdict(rangescan.profile(sub, sig))
     assert cold["profiled"] is False and cold["determined"] is False
     assert "no trial orbit" in cold["reason"], cold["reason"]
@@ -234,3 +234,40 @@ def test_a_narrow_valley_is_found_and_the_fit_is_inside_it():
     lim = v["chi2_min"] + rangescan.DCHI2
     assert sum(1 for r in prof["rows"] if r["chi2"] <= lim) >= rangescan.ZOOM_NODES
     assert constraint.assess(fit) is None, "a distance this well measured must show its orbit"
+
+
+# --- the node solver -----------------------------------------------------------------------
+def test_several_trials_in_one_sweep_match_their_own_sweeps():
+    """`predict_radec_multi` carries a node's trial and its derivative neighbours in one
+    integration; each row must be that trial's own single sweep, on both sides of the epoch."""
+    from pyroorb.forward_model import predict_radec_batch, predict_radec_multi
+    from pyroorb.iod import build_base_sim
+    t0 = 2460000.5
+    times = t0 + np.array([-0.3, -0.1, 0.0, 0.05, 0.4])
+    robs = np.tile([0.9, 0.4, 0.17], (5, 1))
+    states = np.array([[1.9, 0.9, 0.3, -0.004, 0.009, 0.003],
+                       [1.9, 0.9, 0.3, -0.004, 0.0091, 0.003],
+                       [0.95, 0.42, 0.18, -0.008, 0.015, 0.006]])
+    base = build_base_sim(t0)
+    got = predict_radec_multi(base, t0, states, times, robs)
+    one = np.array([predict_radec_batch(base, t0, st, times, robs) for st in states])
+    assert got.shape == (3, 5, 2)
+    assert np.abs(got - one).max() * 3600.0 < 1e-6
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("key, rho_lo, rho_hi, chi2_max", [
+    ("PAIR_2025KF32", 1.7, 3.4, 4.1),     # the limit q = 0.03: 8864 where 4.0 exists
+    ("2009_DQ118", 0.3, 1.1, 0.8),        # ...240 where 0.742 exists
+    ("PAIR_2025NF443", 1.0, 6.0, 1.0),    # the escape speed: 21.5 where 0.17 exists
+])
+def test_a_node_on_a_limit_reaches_its_minimum(key, rho_lo, rho_hi, chi2_max):
+    """Where the free optimum is unbound or plunges past q = 0.03 au, a node's answer lies ON the
+    limit. A solve stopped at the edge reported a chi2 tens to thousands too high there, and one
+    such node splits a flat profile into two "separated distance solutions"."""
+    fit, _ = _fit_best_tracklet(key)
+    rows = [r for r in fit.range_profile()["rows"] if rho_lo <= r["rho"] <= rho_hi]
+    assert len(rows) >= 2
+    worst = max(rows, key=lambda r: r["chi2"])
+    assert worst["chi2"] < chi2_max, (worst["rho"], worst["chi2"])
+    assert min(r["q"] for r in rows) >= rangescan.Q_MIN_AU * (1 - rangescan.BOUND_TOL)

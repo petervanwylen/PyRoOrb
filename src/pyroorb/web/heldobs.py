@@ -19,6 +19,7 @@ weights and with them the orbit. The records are plain scalars and short numeric
 so they round-trip through JSON unchanged. Layout (version 1)::
 
     {"ok": true, "v": 1, "format": "ADES" | "OBS80", "n": <count>,
+     "center": "auto" | "sun" | <planet>,     # what the user set the orbit to be about
      "layouts": [[key, ...], ...],            # each distinct set of keys, once
      "rows": [[layout_index, value, ...], ...]}
 
@@ -111,6 +112,7 @@ def snapshot(session=None, fit_key=None, max_bytes=None):
                                                  for x in k) for k in layouts)):
         return {"ok": False, "error": "too many observations to hold in the browser"}
     out = {"ok": True, "v": VERSION, "format": _format_of(obs), "n": len(rows),
+           "center": engine_api.center_request_of(session=session, fit_key=fit_key),
            "layouts": layouts, "rows": rows}
     if max_bytes is not None:
         size = len(json.dumps(out, allow_nan=False).encode("utf-8"))
@@ -209,6 +211,8 @@ def fit_held(snap, obscodes, force=False):
         return {"ok": False, "error": f"could not re-fit the held observations: {ex}"}
     fmt = snap.get("format") if snap.get("format") in ("ADES", "OBS80") else _format_of(obs)
     meta, present = loader.paste_meta(obs, fmt)
+    if snap.get("center") in engine_api.CENTERS:
+        meta["center_request"] = snap["center"]
     payload = engine_api.fit_obs_list(
         obs, meta, obscodes, force=force,
         meta_extra={"format": fmt, "n_input_designations": len(present),

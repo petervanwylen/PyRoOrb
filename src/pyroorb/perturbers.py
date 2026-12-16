@@ -487,8 +487,8 @@ def screen(fit, candidates=None, base=None):
     tobs = np.asarray(ctx["times_tdb"], float)
     if tobs.min() - 30 < tab.t0 or tobs.max() + 1 > tab.t_hi or not candidates:
         return None
-    tn, sra, sde, Robs = _nights(tobs, np.asarray(ctx["sigma_ra"], float),
-                                 np.asarray(ctx["sigma_dec"], float),
+    tn, sra, sde, Robs = _nights(tobs, np.asarray(ctx["ev"].sig_ra, float),
+                                 np.asarray(ctx["ev"].sig_dec, float),
                                  np.asarray(ctx["Robs"], float))
     i_lo = int(np.floor((tn.min() - 30 - tab.t0) / STEP))
     i_hi = int(np.ceil((tn.max() + 1 - tab.t0) / STEP)) + 1

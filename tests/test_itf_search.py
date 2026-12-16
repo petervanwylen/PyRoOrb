@@ -1739,7 +1739,7 @@ def test_download_refuses_the_document_submission_would_refuse():
             itf.dbio.connect_pub, itf.linkage._family_map)
     api._SESSIONS["dl-test"] = {"fit": object()}
     api._linkage_block = lambda s: {"found": True}
-    api._itf_live_linkage = lambda s, *a, **kw: (doc, None)
+    api._itf_live_linkage = lambda s, *a, **kw: (doc, None, [])
     itf.dbio.connect_pub = lambda cfg: SimpleNamespace(close=lambda: None)
     try:
         # the MPC already merged the pair: the dedup collapses it to one family primary
@@ -1781,7 +1781,7 @@ def test_a_non_submittable_verdict_cannot_be_posted_or_downloaded():
     orig = (api._linkage_block, api._itf_live_linkage, api._direct_submit_allowed)
     api._SESSIONS["nosub-test"] = {"fit": object()}
     api._linkage_block = lambda s: dict(block)
-    api._itf_live_linkage = lambda s, *a, **kw: (doc, None)
+    api._itf_live_linkage = lambda s, *a, **kw: (doc, None, [])
     api._direct_submit_allowed = lambda: True
     sent = []
     try:
@@ -1846,7 +1846,7 @@ def test_one_requested_designation_is_never_a_linkage():
     assert api._ident_linkage_block({"fit": fit}) is None
 
     # (c) the document names the family PRIMARY once; the ITF tracklet is the only news
-    doc, err = api._itf_live_linkage({"fit": fit})
+    doc, err, _ = api._itf_live_linkage({"fit": fit})
     assert doc is not None, err
     link = doc["links"]["link_0"]
     assert link["designations"] == [pack("1999 CN154")], link["designations"]
@@ -1854,7 +1854,7 @@ def test_one_requested_designation_is_never_a_linkage():
 
     # ...and a fit the USER assembled (two designations typed) is untouched by the gate
     fit.n_requested = 2
-    doc2, err2 = api._itf_live_linkage({"fit": fit})
+    doc2, err2, _ = api._itf_live_linkage({"fit": fit})
     assert doc2 is not None, err2
     assert sorted(doc2["links"]["link_0"]["designations"]) == \
         sorted([pack("1999 CN154"), pack("2014 EM304")])
@@ -4549,7 +4549,8 @@ def test_statement_timeout_is_armed_for_search_but_not_maintenance():
         psycopg2.connect = orig
 
     assert seen[cfg.db_user] == "-c statement_timeout=120000", seen
-    assert seen[cfg.db_index_user] is None, \
+    # (its idle-in-transaction limit is another setting: it never ends a running query)
+    assert "statement_timeout" not in (seen[cfg.db_index_user] or ""), \
         f"maintenance must not inherit the sweep ceiling: {seen}"
 
     # 0 disables it entirely (the pre-2026-08 behaviour)

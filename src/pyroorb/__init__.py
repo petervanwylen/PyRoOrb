@@ -239,7 +239,7 @@ def fetch_observations(designations, *, obscodes=None):
 # False = gravity only).
 _NONGRAV = {"auto": None, "none": False}
 # nongrav.MODELS minus "none", spelled out so `import pyroorb` stays light.
-_FORCED_NONGRAV = ("comet1", "comet2", "comet3", "yarkovsky", "srp", "srp2", "srp3")
+_FORCED_NONGRAV = ("comet1", "comet_a2", "comet2", "comet3", "comet_dt", "yarkovsky", "srp", "srp2", "srp3")
 
 
 @fit_covariance
@@ -259,10 +259,12 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
     nongrav : str, default "auto"
         ``"auto"``: the fit decides whether a non-gravitational model is warranted -- comet
         outgassing (A1/A2/A3), or Yarkovsky (A2) on an asteroid with q < 1.4 au -- by an
-        information criterion, and keeps it only when it earns its parameters. ``"none"``:
+        information criterion, and keeps it only when it earns its parameters. A few listed
+        objects get a model, or gravity, fixed in advance instead (``pyroorb.fixedmodels``). ``"none"``:
         gravity only, the comparison fit for asking what the force explains. A model name
-        forces that model whether or not it earns its keep: ``"comet1"`` / ``"comet2"`` /
-        ``"comet3"`` (Marsden A1; A1, A2; A1, A2, A3), ``"yarkovsky"`` (A2, 1/r^2),
+        forces that model whether or not it earns its keep: ``"comet1"`` / ``"comet_a2"`` /
+        ``"comet2"`` / ``"comet3"`` (Marsden A1; A2; A1, A2; A1, A2, A3), ``"comet_dt"`` (A1, A2, A3 and
+        the days DT by which the outgassing peak follows perihelion), ``"yarkovsky"`` (A2, 1/r^2),
         ``"srp"`` / ``"srp2"`` / ``"srp3"`` (radiation pressure, 1/r^2). A forced model is
         fitted on the gravity fit's observation set and then re-joined with any radar.
     center : str, optional
@@ -313,6 +315,7 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
         Fewer than three observations, or an unknown ``nongrav`` or ``center``.
     """
     from pyroorb import fit_object as _fit_object
+    from pyroorb import ngdiscover
     pkey = str(perturbers or "off").strip().lower()
     if pkey not in ("auto", "off", "all"):
         raise ValueError(f"perturbers must be 'auto', 'all' or 'off', not {perturbers!r}")
@@ -339,7 +342,7 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
         seed = _fit_object.fetch_mpc_seed(records, {"designation": designation, **(meta or {})})
     table = _table(obscodes)
     # With a perturber field to settle, the engine fits gravity and automatic nongrav discovery
-    # runs AFTER the screen, in the field it chose (fit_object.discover_nongrav_after_field): a
+    # runs AFTER the screen, in the field it chose (ngdiscover.discover_nongrav_after_field): a
     # perturber is known physics with no free parameter, and an A1/A2 found first could absorb
     # its signature. perturbers="off" calls the engine exactly as before.
     screened = pkey in ("auto", "all") and center is None
@@ -366,7 +369,7 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
                            f"{_pt.summary(extra)} (fit.extra_perturbers)",
                            PerturbersAddedWarning, stacklevel=2)
     if discover_after:
-        fit, _model = _fit_object.discover_nongrav_after_field(
+        fit, _model = ngdiscover.discover_nongrav_after_field(
             fit, table, (meta or {}).get("radar") or [])
     if forced:
         # What notebooks 05 and 06 did by hand: the model on the gravity fit's observation
@@ -486,8 +489,7 @@ def refit(fit, include=None, *, nongrav=None, radar=None, obscodes=None, perturb
                                     seed=_np.asarray(fit._state, float)[:6], drop_nongrav=True)
     else:
         # Seed from the fit's own coefficients when it carries the same or a nested model
-        # (absent axes start at 0); a gravity fit takes the engine's profile seed, which keeps
-        # a weak radial term from sliding back to zero along its degenerate valley.
+        # (absent axes start at 0); on a gravity fit every coefficient starts at 0.
         seed = _fo._lift_nongrav_state(fit, model) if fit.nongrav_model else None
         out = _fo.refine_nongrav(fit, model=model, mask=mask, revert_if_worse=False,
                                  seed_state=seed, asteroids=asteroids)

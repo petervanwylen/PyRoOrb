@@ -310,3 +310,17 @@ def test_a_nongrav_refit_of_a_screened_fit_solves_in_its_field(monkeypatch):
     with pytest.raises(Stop):
         fo.refine_nongrav(fit, "yarkovsky", asteroids=True)
     assert pinned == [fortuna]
+
+
+def test_a_fit_holding_two_backends_can_be_copied():
+    """A re-anchored fit keeps the geometry it was built from, with the backend of that time; once
+    the perturber step has swapped the fit's own, private_ctx met the first one and raised
+    "cannot pickle 'module' object", so the web could not restore the session (47P, 61P)."""
+    import copy
+    from pyroorb import force_assist
+    from pyroorb.forcemodel import PinnedForce
+    old, new = PinnedForce(force_assist, False), PinnedForce(force_assist, True)
+    ctx = {"backend": new, "geom": {"backend": old, "sigma": [1.0]}}
+    out = copy.deepcopy(ctx)
+    assert out["geom"]["backend"] is old and out["backend"] is new
+    assert out["geom"]["sigma"] is not ctx["geom"]["sigma"]

@@ -22,6 +22,7 @@ import pytest
 # The modules that turn observations into an orbit. Not itf/ (search deadlines are bounded-work
 # budgets that report themselves), not web/.
 FIT_CORE = ["force_assist.py", "forward_model.py", "arc_extend.py", "iod.py", "fit_object.py",
+            "centering.py", "ngscreen.py",
             "nongrav.py", "orbit_common.py", "lov.py", "guards.py", "weights.py"]
 
 _CLOCKS = {"perf_counter", "monotonic", "monotonic_ns", "perf_counter_ns", "time", "process_time"}

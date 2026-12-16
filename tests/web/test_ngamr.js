@@ -101,6 +101,17 @@ for (const model of ["srp2", "comet3"]) {
   if (amrText() !== null) fail(`AMR claimed on ${model}: ` + amrText());
 }
 
+// (4b) an A2 too strong for the body's size is not called Yarkovsky; any other fit says nothing.
+for (const label of ["transverse force A2 (1/r²), too strong for Yarkovsky", null]) {
+  w.renderNongrav({
+    force_model: "ASSIST (DE440 + GR)", session: "s1", nongrav_request: "yarkovsky",
+    nongrav: { model: "yarkovsky", params: { A2: 2.1e-12 }, amr: null, label },
+  });
+  const el = doc.querySelector("#ngBody .nglabel");
+  if (label ? !el || !/^Transverse force A2 .*too strong for Yarkovsky$/.test(el.textContent) : el)
+    fail("model label: " + (el && el.textContent));
+}
+
 // (5) it copies with the block (ngcopy.js picks .ngamr up in document order).
 w.renderNongrav({
   force_model: "ASSIST (DE440 + GR)", session: "s1", nongrav_request: "srp",
@@ -115,6 +126,14 @@ setTimeout(() => {
   if (i < 0) fail("AMR line missing from the copied text:\n" + copied);
   if (lines[i] !== "AMR 0.034 ± 0.002 m²/kg") fail("copied AMR: " + JSON.stringify(lines[i]));
   if (!/^A1 /.test(lines[i - 1])) fail("AMR did not copy directly under A1: " + lines[i - 1]);
-  console.log("PASS: AMR line — srp only, ± when computed, and it copies");
+  // (last) the perihelion offset is days, the accelerations au/day^2
+w.renderNongrav({
+  force_model: "ASSIST (DE440 + GR)", session: "s1", nongrav_request: "comet_dt",
+  nongrav: { model: "comet_dt", params: { A1: 4.37e-9, A2: -1.28e-9, A3: 9.8e-10, DT: -8.58 } },
+});
+const cells = [...doc.querySelectorAll("#ngBody td.v")].map((c) => c.textContent);
+if (cells[0] !== "4.370e-9" || cells[3] !== "-8.6 d") fail("DT row: " + JSON.stringify(cells));
+
+console.log("PASS: AMR line — srp only, ± when computed, and it copies");
   process.exit(0);
 }, 0);

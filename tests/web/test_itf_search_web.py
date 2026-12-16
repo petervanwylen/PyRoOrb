@@ -64,6 +64,34 @@ def _mpc_nights_ok(request, monkeypatch):
     monkeypatch.setattr(A, "anchor_problem", lambda astrometry, neo: None)
 
 
+@pytest.fixture(autouse=True)
+def _the_database_names_every_tracklet(_no_ambient_tracklet_names, monkeypatch):
+    """The stub tracklets exist in no database; here it names each one as its line does."""
+    from pyroorb.itf import tracknames
+    monkeypatch.setattr(tracknames, "lookup_trksubs", lambda lines, query=None: {
+        tracknames.obs_unique_id(ln): ln[5:12].strip() for ln in lines})
+
+
+def test_a_printed_name_is_cautioned_with_the_result_and_needs_the_ack(monkeypatch):
+    """The page acknowledges the warnings it was given, so the caution must come with the
+    search result, and Submit must refuse without it."""
+    from pyroorb.itf import tracknames
+    monkeypatch.setattr(tracknames, "lookup_trksubs", lambda lines, query=None: {})
+    sid, _ = _session()
+    fit = E.session_fit(sid)
+    found = E.itf_search_web(sid, {}, _searcher=lambda seed, primaries, cfg: ItfSearchResult(
+        verdict=SearchVerdict.LINKED, reason="ok", fit=fit, itf_obs80=_ITF_LINE + "\n",
+        combined_obs80=_SEED_LINE + "\n" + _ITF_LINE + "\n", linkage={"links": {}},
+        telemetry={"obs_count": 0}))
+    why = tracknames.caution(["PR00001"])
+    assert found["itf"]["warnings"] == [why]
+    sent = []
+    ok_sub = lambda d, c, log: sent.append(d) or (True, "200 OK", None)  # noqa: E731
+    assert not _mpc_submit(found["session"], _submitter=ok_sub)["ok"] and sent == []
+    assert _mpc_submit(found["session"], acked_warnings=[why], _submitter=ok_sub)["ok"]
+    assert tracknames.unnamed(sent[0]) == []
+
+
 def test_the_mpc_night_rule_refuses_a_pending_find():
     """K26E25U: two W84 tracklets on 2019-06-03, 01:09 and 04:16 UT, beside
     a 4-night 2026 seed, were offered as submittable. Under 12 hours apart they are ONE night,
@@ -245,7 +273,7 @@ def test_user_assembled_pair_keeps_both_designations():
     # ...and the document the "Submit linkage" button would send names both too
     from pyroorb.itf.linkage import requested_primaries
     assert requested_primaries(fit) == [obs[0]["designation"], "2021 CV5"]
-    doc, err = E._itf_live_linkage(E._SESSIONS[sid])
+    doc, err, _ = E._itf_live_linkage(E._SESSIONS[sid])
     assert doc is not None, err
     named = doc["links"]["link_0"].get("designations") or []
 
@@ -433,7 +461,7 @@ def test_pending_linkage_survives_a_refit_and_follows_the_mask():
         def is_included(self):
             return list(self._inc)
     s["fit"] = _MaskedFit(fit, itf_id)
-    doc, err = E._itf_live_linkage(s)
+    doc, err, _ = E._itf_live_linkage(s)
     assert doc is None and "not a linkage" in (err or ""), (doc, err)
     r = _mpc_submit(new_sid, _submitter=lambda d, c, log: (True, "200 OK", None))
     assert not r["ok"] and "no longer a linkage" in r["error"], r
@@ -1011,7 +1039,7 @@ def test_a_banned_designation_never_reaches_the_live_document():
     assert "K17Sd6S" in "\n".join(s["itf_pending"]["lines"])
     assert "K17Sd6S" in {t["trksub"] for t in block["tracklets"]}
     # ...and is nowhere in the document the button would send
-    doc, err = E._itf_live_linkage(s)
+    doc, err, _ = E._itf_live_linkage(s)
     assert err is None and doc is not None, (doc, err)
     link = doc["links"]["link_0"]
     assert "K17Sd6S" not in (link.get("designations") or [])

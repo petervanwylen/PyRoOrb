@@ -154,6 +154,11 @@ def assess(fit, n_mc=300, rng_seed=0):
     source = getattr(fit, "optin_source", None)
     if source is not None:
         fit = source
+    # An orbit searched for about a planet (satfit) has its distance from that planet: held
+    # there when the arc could not give it (the page says so, center_held), measured otherwise.
+    # The single-tracklet range profile asks over which distances from the SUN the arc fits.
+    if getattr(fit, "center", None) and str(getattr(fit, "iod_method", "")).startswith("planet:"):
+        return None if fit.center_held else _cov_assess(fit)
     rv = _range_verdict(fit)
     if rv is not None:
         # On a single tracklet the RANGE PROFILE is the whole verdict -- see _range_verdict.

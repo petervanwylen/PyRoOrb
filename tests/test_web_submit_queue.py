@@ -23,7 +23,7 @@ def session(monkeypatch):
     monkeypatch.setattr(api, "_linkage_block", lambda s: dict(block))
     monkeypatch.setattr(api, "_itf_live_linkage", lambda s, *a, **k: (
         {"header": dict(DOC["header"]), "links": {"link_0": dict(DOC["links"]["link_0"])}},
-        None))
+        None, []))
     monkeypatch.setattr(api, "_live_lines", lambda s: [])
     sid = "websubmit-test"
     api._SESSIONS[sid] = {"fit": object(), "itf_pending": {"primaries": []},
@@ -166,7 +166,23 @@ def test_the_pending_linkage_keeps_the_database_trksub():
     reg = AdesRegistry()
     reg.add_records([{"obs80": line, "trksub": "MB00000"}])
     possible = SimpleNamespace(itf_obs80=line + "\n", registry=reg)
-    assert api._itf_trksubs(possible) == {obs_unique_id(line): "MB00000"}
+    assert api.result_trksubs(possible) == {obs_unique_id(line): "MB00000"}
     linked = SimpleNamespace(itf_obs80=line + "\n", registry=None,
                              itf_trksubs={obs_unique_id(line): "MB00000"})
-    assert api._itf_trksubs(linked) == {obs_unique_id(line): "MB00000"}
+    assert api.result_trksubs(linked) == {obs_unique_id(line): "MB00000"}
+
+
+def test_a_printed_name_must_be_acknowledged(session, monkeypatch):
+    """A tracklet the database could not name is sent under its printed name only after the
+    person has clicked through the caution."""
+    from pyroorb.itf.tracknames import caution
+    why = caution(["M31384"])
+    block = {"found": True, "kind": "itf", "submittable": True, "warnings": [why],
+             "name_cautions": [why]}
+    monkeypatch.setattr(api, "_linkage_block", lambda s: dict(block))
+    who = dict(name="J. Smith", email="js@example.org")
+    posts = []
+    poster = lambda d: posts.append(d) or (200, {"ok": True, "document": 1})  # noqa: E731
+    got = api.itf_submit_web(session, [], _poster=poster, **who)
+    assert not got["ok"] and got["warnings"] == [why] and posts == []
+    assert api.itf_submit_web(session, [why], _poster=poster, **who)["ok"] and len(posts) == 1

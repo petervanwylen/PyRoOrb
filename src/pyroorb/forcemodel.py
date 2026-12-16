@@ -42,6 +42,12 @@ class PinnedForce:
         self._backend = backend
         self._asteroids = _norm(asteroids)
 
+    def __deepcopy__(self, memo):
+        """Itself: nothing writes to a backend once it is pinned, and what it wraps (a module) cannot
+        be copied. A fit can hold two, its own and the one in the geometry a re-anchor keeps
+        (ctx["geom"]), and the second made such a fit's web session impossible to restore."""
+        return self
+
     def __getattr__(self, name):
         f = getattr(self._backend, name)
         if name in ASTEROID_AWARE_CALLS and callable(f):

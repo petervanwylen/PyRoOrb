@@ -14,7 +14,7 @@ astropy -- never fit_object -- so importing it can't cycle. ades is imported laz
 the fetch/read entry points (ades imports back into this module's observer geometry, so a
 module-level import would cycle). fit_object re-exports these names for compatibility.
 """
-import json, logging, os, re, sys, threading, urllib.error, urllib.request
+import contextvars, json, logging, os, re, sys, threading, urllib.error, urllib.request
 from pathlib import Path
 import numpy as np
 from pyroorb.console import for_log  # client designations in the log, escaped and cut
@@ -889,9 +889,11 @@ def _fetch_observations(desigs, obscodes, cache_dir=None, prefer_ades=True):
     fetch_errors, fetch_errors_public = {}, {}
     unresolved = {}              # token -> its tracklets, when a trksub needs the user's word
     fragments_unserved = []      # comet fragments the published service answers empty for
+    fetched = _fetch_temporaries([d for d in dict.fromkeys(desig_list) if d in temporary],
+                                 obscodes, cache_dir, prefer_ades, unresolved)
     for d in desig_list:
         if d in temporary:
-            one, why, src = _fetch_temporary(d, obscodes, cache_dir, prefer_ades, unresolved)
+            one, why, src = fetched[d]
             used_neocp |= src == "NEOCP"
             used_sbn |= src == "SBN"
             if not one and d in unresolved:
@@ -1016,6 +1018,25 @@ def requested_id(token):
     if parts and parts[1]:
         return parts[0]
     return ensure_unpacked(str(token))
+
+
+# Temporary tokens asked for at once (_fetch_temporaries): a link's few tracklets, without
+# opening a replica connection for each of a long list.
+TEMPORARY_FETCH_WORKERS = 4
+
+
+def _fetch_temporaries(tokens, obscodes, cache_dir, prefer_ades, unresolved):
+    """``{token: _fetch_temporary(token)}``, several at once: each is 0.8-1.3 s of waiting on
+    the NEOCP and then the replica, so a link of two trksubs waited twice as long as one."""
+    def one(d):
+        return _fetch_temporary(d, obscodes, cache_dir, prefer_ades, unresolved)
+    if len(tokens) < 2:
+        return {d: one(d) for d in tokens}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(TEMPORARY_FETCH_WORKERS, len(tokens))) as pool:
+        # each in a copy of this context: a web fit's deadline is a ContextVar
+        futs = {d: pool.submit(contextvars.copy_context().run, one, d) for d in tokens}
+        return {d: f.result() for d, f in futs.items()}
 
 
 def _fetch_temporary(d, obscodes, cache_dir, prefer_ades, unresolved):

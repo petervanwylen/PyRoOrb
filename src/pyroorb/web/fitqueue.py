@@ -50,9 +50,9 @@ So the session goes to the FIRST claimant only (normally the person whose
 request triggered the fit).  Everyone else receives the identical payload with
 ``session`` replaced by a ``restore`` token, and rehydrates a PRIVATE session
 only if and when they actually interact -- which most people never do.  That
-is cheap by construction: ``fit_object._build_evaluator`` rebuilds the context
-from the observations in about a second, because finding the state is the
-expensive part of a fit and reconstructing the machinery around it is not.
+is cheap by construction: ``fit_object.private_ctx`` copies the fit's context
+in well under a second, because finding the state is the expensive part of a
+fit and copying the machinery around it is not.
 The restore seed is deliberately plain data (observations, mask, state, epoch,
 selectors) so the same record can later be written to ephemeral disk without
 pickling a FittedOrbit -- which would not pickle anyway, since ``fit._ctx``

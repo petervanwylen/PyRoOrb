@@ -5,11 +5,9 @@ Opt-in leaf module: the heliocentric N-body fit is UNCHANGED (the giant planets 
 already perturbers, so a satellite's physics is fit correctly heliocentrically). This
 adds only the two pieces the heliocentric pipeline lacks:
 
-  1. A planet-hinted IOD seed (``planet_hinted_seed``). Ordinary angles-only IOD produces
-     garbage for a satellite because a short arc cannot resolve the topocentric range. But
-     an object inside a planet's Hill sphere sits at essentially the planet's known distance,
-     so we pin rho ~ rho_planet and split the heliocentric velocity into the planet's bulk
-     motion + a secant planetocentric velocity -- a seed that lands the LM in the right basin.
+  1. A way into the right minimum (``satfit.py``). Ordinary angles-only IOD produces garbage for
+     a satellite because a short arc cannot resolve the topocentric range; an object inside a
+     planet's Hill sphere sits near the planet's known distance, and the search starts there.
 
   2. Planetocentric element reporting (``planetocentric_elements`` / ``report``): reframe the
      converged heliocentric state onto the planet, compute classical elements with the
@@ -106,66 +104,6 @@ def planet_helio_state(name, jd_tdb):
     pos = (p - sp).xyz.to(u.au).value
     vel = (v - sv).xyz.to(u.au / u.day).value
     return np.concatenate([np.asarray(pos, float), np.asarray(vel, float)])
-
-
-def planet_hinted_seed(obs, geom, planet, vel_span=None, speed_scale=None):
-    """Planet-hinted IOD seed for a satellite of ``planet``.
-
-    Returns ``(state_eq_helio, seed_epoch_tdb)``: a heliocentric-equatorial 6-state anchored at
-    the middle observation time (within-arc, per find_orb's epoch rule). Places the object at the
-    planet's topocentric distance along each line of sight (it is inside the Hill sphere) and
-    splits the heliocentric velocity into the planet's bulk motion + a planetocentric term.
-
-    The planetocentric velocity DIRECTION is a central difference of the planetocentric offset over
-    a short baseline bracketing the mid-epoch (``vel_span`` days, default ~1/8 of the arc, capped);
-    a full-arc secant badly under-estimates the tangent once the arc spans a large fraction of the
-    (~hundreds-of-days) period. The planetocentric SPEED is the single most basin-determining
-    quantity (it sets the eccentricity) and angles-only cannot pin it, so ``_fit_from_planet_seed``
-    MULTI-STARTS over ``speed_scale`` -- the speed as a multiple of the local circular speed
-    sqrt(GM/r) -- and keeps the best-fitting orbit. ``speed_scale=None`` uses the raw secant speed."""
-    Robs = geom["Robs"]
-    times = np.asarray(geom["times_tdb"], float)
-    ra = np.asarray(geom["obs_ra"], float)
-    dec = np.asarray(geom["obs_dec"], float)
-    n = len(times)
-    if n < 2:
-        raise ValueError("planet-hinted seed needs at least 2 observations")
-    order = np.argsort(times)
-    t_sorted = times[order]
-    mid = n // 2
-    i1 = order[mid]
-    arc = float(t_sorted[-1] - t_sorted[0])
-    if vel_span is None:
-        vel_span = min(30.0, max(1.0, arc / 8.0))
-
-    def offset(i):
-        Rp = planet_helio_state(planet, times[i])
-        Ro = np.asarray(Robs[i], float)
-        rho_p = float(np.linalg.norm(Rp[:3] - Ro))          # planet's topocentric range
-        r_obj = Ro + rho_p * los_unit(ra[i], dec[i])        # object pinned to that range along the LOS
-        return r_obj, Rp, r_obj - Rp[:3]                    # (helio pos, planet state, planetocentric offset)
-
-    rm, Pm, off_m = offset(i1)
-    tm = t_sorted[mid]
-    # central-difference planetocentric velocity over a short baseline bracketing tm
-    lo = order[int(np.argmin(np.abs(t_sorted - (tm - vel_span / 2.0))))]
-    hi = order[int(np.argmin(np.abs(t_sorted - (tm + vel_span / 2.0))))]
-    if times[hi] == times[lo]:                              # degenerate -> widen to the whole arc
-        lo, hi = order[0], order[-1]
-    _, _, off_lo = offset(lo)
-    _, _, off_hi = offset(hi)
-    dt = times[hi] - times[lo]
-    v_plan = (off_hi - off_lo) / dt if dt != 0 else np.zeros(3)
-    if speed_scale is not None:
-        # keep the observed direction, set the speed to speed_scale * local circular speed
-        vn = float(np.linalg.norm(v_plan))
-        direction = v_plan / vn if vn > 0 else np.array([0.0, 0.0, 1.0])
-        r = float(np.linalg.norm(off_m))
-        v_circ = math.sqrt(planet_gm(planet) / r) if r > 0 else 0.0
-        v_plan = speed_scale * v_circ * direction
-    v_seed = Pm[3:] + v_plan                                 # planet bulk motion + planetocentric
-    state = np.concatenate([rm, v_seed])
-    return state, float(tm)
 
 
 # --------------------------------------------------------------------------- auto-detection (b)

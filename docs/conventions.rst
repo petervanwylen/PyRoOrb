@@ -47,6 +47,10 @@ non-gravitational acceleration the fit keeps. The 16 most massive asteroids join
 inside :class:`~pyroorb.asteroid_perturbers` (the same as setting ``PYROORB_ASTEROIDS_PATH``);
 without it a library fit uses the planets only. (The command line's ``--asteroids`` and the web
 UI's toggle instead re-polish a finished fit with them.)
+
+Pluto itself is one of those masses, so it is never fitted: asked for Pluto, PyRoOrb delivers
+DE440's own orbit (the Pluto system barycentre) with the observations' residuals against it,
+and that orbit carries no uncertainty (``FittedOrbit.ephemeris_body`` is ``"pluto"``).
 ``fit.force_model`` names the field (``+16ast`` when the asteroids were used). Every prediction
 from a fit -- :func:`~pyroorb.ephemeris`, :func:`~pyroorb.propagate`,
 :func:`~pyroorb.close_approaches`, the radar functions and the ensembles -- integrates in that

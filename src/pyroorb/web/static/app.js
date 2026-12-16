@@ -115,8 +115,9 @@ let _astFlashKey = null, _sysFlashKey = null, _ngFlashKey = null, _ngWarnKey = n
 let _ptFlashKey = null, _ptKernelNoted = false;
 const _NG_LABEL = { yarkovsky: "Yarkovsky (A2)", srp: "solar radiation pressure (A1)",
   srp2: "1/r² model, A1+A2 (SRP + Yarkovsky-type)", srp3: "1/r² model, A1+A2+A3",
-  comet1: "comet out-gassing (A1, radial)",
-  comet2: "comet out-gassing (A1, A2)", comet3: "comet out-gassing (A1, A2, A3)" };
+  comet1: "comet out-gassing (A1, radial)", comet_a2: "comet out-gassing (A2, transverse)",
+  comet2: "comet out-gassing (A1, A2)", comet3: "comet out-gassing (A1, A2, A3)",
+  comet_dt: "comet out-gassing (A1, A2, A3) peaking DT days after perihelion" };
 // A multi-designation fit is a proposed identification, and the submit button
 // appearing is not self-explanatory -- say what the engine concluded, once per
 // session, and repeat each caution it attached. A 'no' verdict is deliberately
@@ -193,11 +194,19 @@ function flashFitBanners(p) {
   // gravity-only orbit left a systematic trend this inner, multi-apparition object.
   if (p.nongrav_auto && p.session && p.session !== _ngFlashKey) {
     _ngFlashKey = p.session;
-    flashBanner("Auto-detected a non-gravitational model — "
-      + (_NG_LABEL[p.nongrav_auto] || p.nongrav_auto) + " — and applied it. The gravity-only "
+    const ngName = (p.nongrav && p.nongrav.label) || _NG_LABEL[p.nongrav_auto] || p.nongrav_auto;
+    flashBanner(p.nongrav_fixed
+      ? ngName + " is the model PyRoOrb always uses for this object: "
+        + p.nongrav_fixed + ". Use the model dropdown to compare."
+      : "Auto-detected a non-gravitational model — "
+      + ngName + " — and applied it. The gravity-only "
       + "orbit left a systematic signal that a non-gravitational term explains better "
       + "(BIC margin). Use the model dropdown to compare.",
       "info");
+  } else if (p.nongrav_fixed_gravity && p.session && p.session !== _ngFlashKey) {
+    _ngFlashKey = p.session;
+    flashBanner("PyRoOrb always fits this object with gravity only: " + p.nongrav_fixed
+      + ". Use the model dropdown to compare.", "info");
   }
   // Amber (long-lived): the applied non-gravitational model has coefficients that may be
   // non-physical (e.g. A1 implies a sub-rock density). Advisory ONLY — the model was still fitted
@@ -267,13 +276,6 @@ async function runFit() {
       // plainly instead of "could not fit", which reads as the fit having failed.
       if (p.busy) {
         $("msg").innerHTML = `<b>The server is busy.</b> ${escHtml(p.error || "")}`;
-        $("status").innerHTML = "";
-        return;
-      }
-      // Pluto is a DE440 perturber in our force model -> banned. Pop the banner and say why.
-      if (p.pluto_banned) {
-        flashBanner(p.banner || p.error, "alert");
-        $("msg").innerHTML = `<b>Pluto is banned.</b> ${escHtml(p.banner || p.error || "")}`;
         $("status").innerHTML = "";
         return;
       }
@@ -1110,6 +1112,8 @@ async function runNongrav(model) {
 
 const ngFmt = (v) => (v === null || v === undefined || Number.isNaN(v))
   ? "—" : v.toExponential(3);
+// a coefficient in its own unit: the perihelion offset DT is days, the A's au/day²
+const ngVal = (k, v) => (k === "DT" && Number.isFinite(v)) ? `${v.toFixed(1)} d` : ngFmt(v);
 
 // On-demand HONEST ± (the "compute uncertainties" button): the interactive fit serves the fast
 // linear sigma, which we never display; this asks the server for the profile-likelihood interval
@@ -1291,14 +1295,15 @@ function renderNongrav(p) {
   const shown = ng._sigmas || null, unc = new Set(ng._unc || []);
   const intervals = ng._intervals || {};
   const jk = ng._jk || {};                       // delete-1-tracklet robustness sigma (button result)
-  const AXES = { A1: "A1 · radial", A2: "A2 · transverse", A3: "A3 · normal" };
+  const AXES = { A1: "A1 · radial", A2: "A2 · transverse", A3: "A3 · normal",
+                 DT: "DT · peak after perihelion" };
   const rows = Object.keys(AXES).filter((k) => k in params).map((k) => {
     const v = params[k];
     let sCell = "", dCell = "";
     if (shown) {
       const s = shown[k];
       if (unc.has(k)) {
-        sCell = `&gt; ± ${ngFmt(s)}`;
+        sCell = `&gt; ± ${ngVal(k, s)}`;
         dCell = `<span class="ngsig weak" title="the fit constrains this no better than zero">unconstrained</span>`;
       } else {
         const sig = (s && s > 0) ? Math.abs(v) / s : null;   // significance off the PROFILE sigma
@@ -1306,9 +1311,9 @@ function renderNongrav(p) {
         // meaningfully on the degenerate valley; otherwise a plain "± sig".
         const iv = intervals[k];
         if (iv && Math.abs(iv[1] - iv[0]) > 0.15 * Math.max(iv[0], iv[1], 1e-300)) {
-          sCell = `<span title="asymmetric Δχ²=1 interval">+${ngFmt(iv[1])} / −${ngFmt(iv[0])}</span>`;
+          sCell = `<span title="asymmetric Δχ²=1 interval">+${ngVal(k, iv[1])} / −${ngVal(k, iv[0])}</span>`;
         } else {
-          sCell = `± ${ngFmt(s)}`;
+          sCell = `± ${ngVal(k, s)}`;
         }
         dCell = sig === null ? "" : `<span class="${sig >= 3 ? "ngsig strong" : "ngsig weak"}">${sig.toFixed(1)}σ</span>`;
       }
@@ -1353,7 +1358,7 @@ function renderNongrav(p) {
             `one could still flip the sign">` +
             `(${d.attempted ?? d.n} of ${d.n_tracklets} tracklets tried, ${d.n} converged)</span>`
           : "";
-        body = `robustness (jackknife): ± ${ngFmt(d.se)} · ${verdict}${cover}`;
+        body = `robustness (jackknife): ± ${ngVal(k, d.se)} · ${verdict}${cover}`;
       }
       const flagged = d.assessed !== false && d.spans_zero;
       const scope = d.sampled ? "a sampled tracklet" : "any one tracklet";
@@ -1363,7 +1368,7 @@ function renderNongrav(p) {
         `${body}</td></tr>`;
     }
     return `<tr><td class="k" title="${AXES[k]}">${k}</td>` +
-      `<td class="v mono">${ngFmt(v)}</td><td class="s mono">${sCell}</td>` +
+      `<td class="v mono">${ngVal(k, v)}</td><td class="s mono">${sCell}</td>` +
       `<td class="d">${dCell}</td></tr>` + jkRow;
   }).join("");
   const sigCtl = shown
@@ -1378,7 +1383,10 @@ function renderNongrav(p) {
     ? `<div class="ngnote bad">${ng._notrobust.join(", ")} not robust to dropping a tracklet — ` +
       `the formal ± is optimistic here (it cannot be told from a systematic or a few high-leverage tracklets).</div>`
     : "";
-  body.innerHTML =
+  // what the fit shows when the model's own name claims too much (server: yarkovsky.label)
+  const label = ng.label
+    ? `<div class="ngnote nglabel">${escHtml(ng.label[0].toUpperCase() + ng.label.slice(1))}</div>` : "";
+  body.innerHTML = label +
     `<table class="kv ngtab">${head}<tbody>${rows}</tbody></table>` +
     ngAmrLine(ng) + jkNote + sigCtl + `<div class="ngunit">A in au/day²</div>`;
 }
@@ -1555,7 +1563,7 @@ function renderStatus(p) {
   // Natural-satellite badge: the object orbits a giant planet (auto-detected or --center'd).
   const sp = p.planetocentric;
   const sat = sp
-    ? `<span class="chip sat" title="Detected as a natural satellite — its orbit about ${sp.center_label} is shown in the Orbital elements panel (toggle heliocentric ⇄ ${sp.center_label}-centric).">${sp.class}</span>`
+    ? `<span class="chip sat" title="${p.center_request === sp.center ? "Set to orbit this planet" : "A natural satellite"} — its orbit about ${sp.center_label} is shown in the Orbital elements panel (toggle heliocentric ⇄ ${sp.center_label}-centric).">${sp.class}</span>`
     : "";
   // Prefer the published "(279) Thule" number+name form (several bodies -> show all);
   // fall back to the working designation when nothing resolved (e.g. an unnumbered
@@ -1607,9 +1615,11 @@ let _lastElemObj = null;
 function renderElements(p) {
   renderConstraintWarn(p);
   const sat = p.planetocentric;                 // null unless this object is a satellite
-  if (p.object !== _lastElemObj) {              // a freshly loaded object picks the default view
+  // a freshly loaded object, or a new center for this one, picks the default view
+  const viewKey = p.object + "|" + (sat ? sat.center : "");
+  if (viewKey !== _lastElemObj) {
     elemView = sat ? "planeto" : "helio";
-    _lastElemObj = p.object;
+    _lastElemObj = viewKey;
   }
   if (!sat) elemView = "helio";
   // Satellite view toggle: heliocentric ⇄ <Planet>-centric osculating elements.
@@ -1622,7 +1632,10 @@ function renderElements(p) {
       `<button class="segbtn ${elemView === "planeto" ? "active" : ""}" data-ev="planeto" ` +
       `title="Osculating elements about ${sat.center_label} — the satellite's real orbit">${sat.center_label}-centric</button>`;
     tog.querySelectorAll("button").forEach((b) => {
-      b.onclick = () => { elemView = b.dataset.ev; renderElements(CURRENT); };
+      b.onclick = () => {
+        elemView = b.dataset.ev; renderElements(CURRENT);
+        document.dispatchEvent(new CustomEvent("pyroorb:elemview", { detail: CURRENT }));   // satview.js
+      };
     });
   } else {
     tog.hidden = true; tog.innerHTML = "";
@@ -1665,9 +1678,11 @@ function renderPhysical(p) {
     ? `${fmt(ph.moid_earth_au, 4)} au` : "—";
   $("physBody").innerHTML =
     cell("class", ph.class || "—") +
-    cell("Earth MOID", moid) +
-    cell("T<sub>J</sub>", fmt(ph.tisserand_jupiter, 2)) +
-    cell("U (uncert.)", ph.U !== null ? fmt(ph.U, 1) : "—") +
+    // a satellite's own figures replace the hazard ones, which mean nothing for it (centerpick.js)
+    (p.planetocentric && window.satelliteCells ? window.satelliteCells(p, cell)
+      : cell("Earth MOID", moid) +
+        cell("T<sub>J</sub>", fmt(ph.tisserand_jupiter, 2)) +
+        cell("U (uncert.)", ph.U !== null ? fmt(ph.U, 1) : "—")) +
     cell("H (abs. mag)", ph.H !== null ? `${fmt(ph.H, 2)} ± ${fmt(ph.H_sigma, 2)}` : "—") +
     cell("force model", p.force_model) +
     cell("frame", ph.frame.replace(" (heliocentric)", ""));
@@ -2039,6 +2054,8 @@ function renderOCPlot(p) {
     if (ocAxes.dec) amax = Math.max(amax, Math.abs(vDec(r) || 0));
   }
   amax = Math.min(amax, cap);  // clamp so a few wild outliers don't flatten the rest
+  // a range the user fixed (ocscale.js) holds across model switches
+  if (typeof ocScaleRange === "function") amax = ocScaleRange(amax, ocUnit, p);
 
   // Piecewise jd -> axis-day map, with long voids compressed to OC_GAP_CAP.
   const uniq = [...new Set(p.residuals.map((r) => r.jd_utc))].sort((a, b) => a - b);
@@ -2059,9 +2076,11 @@ function renderOCPlot(p) {
   // axes
   svg += `<line x1="${m.l}" y1="${y(0)}" x2="${W - m.r}" y2="${y(0)}" stroke="#30363d"/>`;
   svg += `<line x1="${m.l}" y1="${m.t}" x2="${m.l}" y2="${H - m.b}" stroke="#30363d"/>`;
-  const unit = sig ? "σ" : "″", prec = sig ? 0 : 1;
+  // tick precision follows the range, so a typed ±0.25″ or ±2.5σ reads as itself
+  const unit = sig ? "σ" : "″";
+  const prec = sig ? (Number.isInteger(amax) ? 0 : 1) : (amax < 1 ? 2 : 1);
   for (const t of [-amax, 0, amax]) {
-    const lbl = t === 0 ? "0" : t.toFixed(prec) + unit;
+    const lbl = t === 0 ? "0" : String(+t.toFixed(prec)) + unit;
     svg += `<text x="2" y="${y(t) + 3}" fill="#8b949e" font-size="9">${lbl}</text>`;
   }
   // compressed-gap break markers. A long void (> APPARITION_GAP_DAYS, i.e. a separate
@@ -2376,8 +2395,17 @@ class Orbit3D extends OrthoView {
     // Frame the aphelion; an unbound orbit has none, so frame the sampled branch's far end.
     let reach = data ? (data.Q || 0) : 0;
     if (data && !reach && data.path) for (const p of data.path) reach = Math.max(reach, Math.hypot(p[0], p[1], p[2]));
+    this.reach = reach;
     this.span = data ? Math.max(reach, 1.6) * 1.15 : 3;
     this._anchor(data ? data.epoch_jd : jsDateToJd(new Date()));   // default: fit epoch, centred
+  }
+
+  // The planets to draw. Fullscreen: every one near the frame. The small panel: Earth, Mars
+  // and Jupiter, plus each outer planet the object's aphelion approaches (>= 0.8 of the
+  // planet's a, so its orbit also fits the frame).
+  _shownPlanets() {
+    return PLANETS.filter((p) => p.a[0] < this.span * 1.5 &&
+      (this.full || p.core || (p.a[0] > 6 && this.reach >= 0.8 * p.a[0])));
   }
 
   // recentre the ±2yr scrubber on `jd` (buttons / date pick / new fit)
@@ -2453,7 +2481,7 @@ class Orbit3D extends OrthoView {
     }
 
     // planets: their orbits (faint ellipses) + a dot at the selected date.
-    const shown = PLANETS.filter((p) => (this.full || p.core) && p.a[0] < this.span * 1.5);
+    const shown = this._shownPlanets();
     this._drawPlanets(f, this.jd, { planets: shown, alpha: 0.32, dotR: 2.5, label: this.full });
 
     // Sun
@@ -3374,7 +3402,8 @@ const _setHidden = (el, on) => { el.hidden = !on; };
 // _ephemHandle so every export product reflects the same displayed orbit.
 function exportUrl(kind, extra = "") {
   if (!CURRENT) return null;
-  return `/api/export/${kind}?${_ephemHandle()}${extra}`;
+  const about = window.exportAbout ? window.exportAbout(kind) : "";   // satview.js
+  return `/api/export/${kind}?${_ephemHandle()}${about}${extra}`;
 }
 
 $("exportBtn").addEventListener("click", (e) => {
@@ -3398,7 +3427,7 @@ $("exportMenu").addEventListener("click", (e) => {
     if (u) window.open(u, "_blank");
   } else {                                    // elements / mpcorb / sof -> copy/paste box
     const u = exportUrl(kind);
-    if (u) openExportText(EXPORT_TITLES[kind] || "Export", u);
+    if (u) openExportText((window.exportLabel && window.exportLabel(kind)) || EXPORT_TITLES[kind] || "Export", u);
   }
 });
 
@@ -3734,12 +3763,6 @@ async function runPaste(url, btn, busy) {
       }, p);
     }
     if (!p.ok) {
-      // Pasted Pluto astrometry is banned (DE440 perturber) -- pop the banner and explain.
-      if (p.pluto_banned) {
-        flashBanner(p.banner || p.error, "alert");
-        $("msg").innerHTML = `<b>Pluto is banned.</b> ${escHtml(p.banner || p.error || "")}`;
-        return;
-      }
       $("msg").innerHTML = `<b>Could not process pasted observations.</b> ${escHtml(p.error || "")}` +
         (p.hint ? `<br><span style="color:var(--muted)">${escHtml(p.hint)}</span>` : "");
       return;

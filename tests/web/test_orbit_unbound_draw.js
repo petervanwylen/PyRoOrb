@@ -114,5 +114,17 @@ check("Orbarium sightline tips are distinct points along the branch, not one sta
 orb.setData({ orbit3d: { ...orbit3d, n_deg_per_day: null }, residuals });
 check("Orbarium still refuses an orbit with no mean motion", typeof orb.note === "string" && orb.note.includes("converged"));
 
-console.log(failures ? `\n${failures} FAILED` : "\nall passed");
+// 5. the small panel adds each outer planet the aphelion approaches --------------------
+const names = (Q, full = false) => {
+  view.full = full; view.setData({ ...orbit3d, Q });
+  return view._shownPlanets().map((p) => p.name).join(" ");
+};
+check("small panel: a main-belt aphelion shows nothing past Jupiter", names(3.2) === "Earth Mars Jupiter");
+check("small panel: a Jupiter-Trojan aphelion shows no Saturn", names(5.6) === "Earth Mars Jupiter");
+check("small panel: an aphelion near Saturn adds Saturn", names(8.5) === "Earth Mars Jupiter Saturn");
+check("small panel: an aphelion near Uranus adds Uranus", names(18) === "Earth Mars Jupiter Saturn Uranus");
+check("small panel: an aphelion past Neptune adds Neptune", names(45) === "Earth Mars Jupiter Saturn Uranus Neptune");
+check("fullscreen still shows Mercury and Venus", names(3.2, true) === "Mercury Venus Earth Mars Jupiter");
+
+console.log(failures ?`\n${failures} FAILED` : "\nall passed");
 process.exit(failures ? 1 : 0);

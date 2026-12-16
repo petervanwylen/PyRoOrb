@@ -13,7 +13,7 @@ particle_params[3j+0..2] = A1,A2,A3; globals alpha/r0/nm/nn/nk define g(r)); we
 just choose the constants and which A_i to solve for.
 
 find_orb does the same: it offers a handful of MODELS, each a fixed g(r) plus a
-subset of {A1,A2,A3} (and, not yet here, the asymmetric-outgassing time-lag DT)
+subset of {A1,A2,A3} and the perihelion offset DT of asymmetric out-gassing (lagforce.py)
 that the differential correction is allowed to vary. The rest are held at zero.
 This module is that menu: a registry the fit reads, nothing object-specific.
 
@@ -21,6 +21,8 @@ PROVENANCE: the g(r) laws and the A1/A2/A3 radial/transverse/normal decompositio
 are the public Marsden-Sekanina-Yeomans (1973) standard, also used by JPL's
 small-body nongrav solutions and ASSIST; emulated, not copied.
 """
+import numpy as np
+
 
 # --- g(r) heliocentric-distance scaling laws -------------------------------------
 # ASSIST evaluates  g = alpha * (r/r0)^-nm * (1 + (r/r0)^nn)^-nk .
@@ -41,17 +43,28 @@ INVSQ_GR = {"alpha": 1.0, "r0": 1.0, "nm": 2.0, "nn": 1.0, "nk": 0.0}
 # g(r) law, and a per-fit `scale` (au/day^2) so the solved-for values land near
 # O(1) and the LM stays well conditioned -- comet out-gassing is ~1e-8 au/day^2,
 # asteroid Yarkovsky ~1e-14.
-A_AXES = ("A1", "A2", "A3")                  # radial, transverse, normal (ASSIST order)
+# Parameter order: radial, transverse, normal (ASSIST's, au/day^2), then the perihelion offset
+# of the comet law in days. A coefficient vector has three entries, or four where DT is free.
+A_AXES = ("A1", "A2", "A3", "DT")
+DT_SCALE = 10.0                              # days; DT's LM scale, as `scale` is the A's
 
 MODELS = {
     # pure gravity -- the default; refine is a no-op
     "none":        {"params": (),                 "gr": None,      "scale": 0.0},
-    # comet out-gassing: radial-only (the conservative first step of the comet model sequence) ...
+    # comet out-gassing: the two one-term models, radial-only and transverse-only. A2 is the term
+    # a multi-apparition comet's data usually pin down first: it changes the period, so its
+    # signature grows from one perihelion to the next, while a lone radial A1 is largely absorbed
+    # by the semimajor axis. JPL's comet solutions carry A2 alone on 81 of 361 and A1 alone on 6.
+    # find_orb has no one-term comet model at all ...
     "comet1":      {"params": ("A1",),            "gr": COMET_GR,  "scale": 1e-8},
+    "comet_a2":    {"params": ("A2",),            "gr": COMET_GR,  "scale": 1e-8},
     # ... radial+transverse (find_orb's default comet model) ...
     "comet2":      {"params": ("A1", "A2"),       "gr": COMET_GR,  "scale": 1e-8},
     # ... and the full radial+transverse+normal set
     "comet3":      {"params": ("A1", "A2", "A3"), "gr": COMET_GR,  "scale": 1e-8},
+    # ... with the peak of the out-gassing DT days after perihelion (find_orb's four-parameter
+    # comet model)
+    "comet_dt":    {"params": ("A1", "A2", "A3", "DT"), "gr": COMET_GR, "scale": 1e-8},
     # asteroid Yarkovsky: a single transverse term on an inverse-square law
     "yarkovsky":   {"params": ("A2",),            "gr": INVSQ_GR,  "scale": 1e-14},
     # solar radiation pressure on an inverse-square law -- find_orb's SRP family:
@@ -78,19 +91,30 @@ def free_indices(name):
     return [A_AXES.index(p) for p in model(name)["params"]]
 
 
+def scales(name):
+    """What one LM unit of each free parameter is, in fit order: the model's `scale` (au/day^2)
+    for an A, DT_SCALE days for DT."""
+    return np.array([DT_SCALE if p == "DT" else model(name)["scale"] for p in model(name)["params"]])
+
+
 def full_A(name, free_values):
-    """Expand the k free, SCALED parameter values into the length-3 A vector
-    [A1,A2,A3] in physical au/day^2 (fixed axes are 0). `free_values` are in units
-    of the model's `scale`, i.e. what the LM actually carries."""
-    spec = model(name)
-    A = [0.0, 0.0, 0.0]
-    for idx, v in zip(free_indices(name), free_values):
-        A[idx] = float(v) * spec["scale"]
+    """Expand the k free, SCALED parameter values into the physical vector [A1,A2,A3] (au/day^2,
+    fixed axes 0), with DT (days) as a fourth entry where the model has one. `free_values` are in
+    units of `scales(name)`, i.e. what the LM actually carries."""
+    A = [0.0] * (4 if "DT" in model(name)["params"] else 3)
+    for idx, v, scale in zip(free_indices(name), free_values, scales(name)):
+        A[idx] = float(v) * float(scale)
     return A
 
 
+def vector_of(params):
+    """The physical vector of a {name: value} mapping, absent entries 0; four long with a DT."""
+    params = params or {}
+    return [float(params.get(p, 0.0) or 0.0) for p in (A_AXES if params.get("DT") else A_AXES[:3])]
+
+
 # --- physical-plausibility constants & helpers -----------------------------------
-# Used by the automatic nongrav-discovery routine (fit_object.discover_nongrav) to
+# Used by the automatic nongrav-discovery routine (ngdiscover.discover_nongrav) to
 # reject a "detection" whose fitted coefficient is physically absurd -- i.e. a free A
 # that is really absorbing astrometric systematics (regional star-catalog bias, timing
 # error, a missed perturber) rather than a real non-gravitational force.
@@ -381,7 +405,7 @@ def a3_asteroid_note(a3, a2, a1=0.0):
 # Yarkovsky/SRP -- ~1e-8 au/day^2 is typical and very active comets reach ~1e-6. A single
 # generous magnitude ceiling, applied to every fitted axis, vetoes only a runaway term that is
 # really absorbing astrometric systematics; the chi2 effect-size + nested-F-test bars do the
-# real discrimination (see fit_object.discover_comet_nongrav). 1e-5 au/day^2 is ~3% of solar
+# real discrimination (see ngdiscover.discover_comet_nongrav). 1e-5 au/day^2 is ~3% of solar
 # gravity at 1 au -- already extreme for a comet, so anything above it is non-physical.
 COMET_A_MAX_AUD2 = 1e-5           # |A1|,|A2|,|A3| ceiling for a credible comet out-gassing term
 

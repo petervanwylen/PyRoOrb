@@ -3,6 +3,46 @@
 PyRoOrb follows semantic versioning from 1.0.0; until then the 0.9.x releases may still
 change the Python API. 0.9.1 is the first release on PyPI.
 
+## Unreleased
+
+- A comet model with a perihelion offset, `comet_dt` (A1, A2, A3 and DT in days, positive when the
+  activity peaks after perihelion). It is fitted only when asked for by name (`nongrav="comet_dt"`,
+  `--nongrav comet_dt`, the web page's menu), never chosen automatically.
+- Comets keep more of their apparitions: the last rejection is scaled by the orbit's own rms, and
+  is kept only when the orbit then holds the observations better.
+- An asteroid's transverse force more than 10 times what the Yarkovsky effect can give a body of its
+  size is fitted under the comet law (`comet_a2`) unless 1/r² fits better.
+- More asteroids get their Yarkovsky force: the quick screen before discovery no longer keeps an
+  object from the 3-sigma test when a linear version of that test predicts a detection (2013 CA88,
+  2018 UX1, 523801, 523950). A detection under 4 sigma is labelled marginal.
+- The extra starting points and the final polish of non-gravitational fits are gone: with the corrected
+  Jacobian steps they changed nothing. `PYROORB_NG_RESCUE` and `PYROORB_NG_POLISH` no longer exist.
+- Fixed: the web page could not restore the session of some comets (47P, 61P).
+- A hand-kept list of objects whose non-gravitational model is fixed in advance instead of
+  discovered (`pyroorb.fixedmodels`). It holds one object: 2016 GW221 is fitted with
+  `comet3` (A1, A2, A3), which keeps 232 of its 234 observations where the discovered
+  Yarkovsky model kept 229. `nongrav="none"` and a named model still win.
+- Sky check: a natural satellite whose orbit rests on less than one revolution of
+  observations (75 of the MPC's 393) is reliable only near them. Farther than one arc length
+  from its observed arc it is still listed, with `orbit_uncertain`, and is never given as a
+  tracklet's identification.
+- The sky check's quick-pass margin is measured on every catalogue orbit, in three classes: an
+  orbit clear of the Earth and of Jupiter (94% of the catalogue) has its own, 15 times
+  tighter, table out to five years from the epoch; one reaching the giant planets is measured
+  to 1100 days, one reaching the Earth to 450, and each is always integrated beyond (the old
+  extrapolation was not a bound).
+- Fixed: the sky check could list an object at the exact antipode of a field as inside it
+  (dates outside the near-Earth ephemeris window).
+- Pluto is no longer refused. It is a mass of the DE440 ephemeris, so nothing is fitted:
+  asked for Pluto (by name, number, `1930 BM`, or observations that carry its number),
+  `fit_orbit`, the command line and the web page deliver DE440's own orbit (the Pluto system
+  barycentre) with the observations' residuals against it. The orbit has no uncertainty and no
+  step refits it (`FittedOrbit.ephemeris_body`, `pyroorb.ephembody`); ephemerides, propagation
+  and a change of epoch read the ephemeris. `guards.PlutoBanError` is gone.
+- Fixed: the sky check placed (134340) Pluto by integrating its catalogue orbit, which the
+  integrator's own Pluto throws (34' off after half a year: a field on Pluto did not list
+  it). Its position is now read from DE440.
+
 ## 0.9.4 - 2026-12-04
 
 - The orbit uncertainty PyRoOrb reports (covariance, element sigmas, the +/- of a

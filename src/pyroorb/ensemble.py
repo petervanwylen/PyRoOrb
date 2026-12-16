@@ -63,7 +63,7 @@ class OrbitEnsemble:
         self.weights = w / w.sum()
         self.epoch_tdb = float(epoch_tdb)
         self.method = method
-        self.nongrav_A = None if nongrav_A is None else np.asarray(nongrav_A, float).reshape(-1, 3)
+        self.nongrav_A = None if nongrav_A is None else np.atleast_2d(np.asarray(nongrav_A, float))
 
     def __len__(self):
         return len(self.states)
@@ -278,19 +278,18 @@ def sample_orbits(fit, n=500, method="covariance", *, rng_seed=0, n_sigma=3.0):
 
 
 def _covariance(fit, n, rng_seed):
+    import pyroorb.nongrav as _ng
     cov, names = fit.parameter_covariance()
     s = np.asarray(fit.state(), float)[:6]
-    A0 = np.zeros(3)
-    for k, ax in enumerate(("A1", "A2", "A3")):
-        A0[k] = float((fit.nongrav_params or {}).get(ax, 0.0))
-    mean = np.concatenate([s, [A0[("A1", "A2", "A3").index(nm)] for nm in names[6:]]])
+    A0 = np.array(_ng.vector_of(fit.nongrav_params))
+    mean = np.concatenate([s, [A0[_ng.A_AXES.index(nm)] for nm in names[6:]]])
     rng = np.random.default_rng(rng_seed)
     draws = rng.multivariate_normal(mean, 0.5 * (cov + cov.T), size=int(n), check_valid="ignore")
     A = None
     if _p._nongrav(fit, True) is not None:
         A = np.tile(A0, (len(draws), 1))
         for j, nm in enumerate(names[6:]):
-            A[:, ("A1", "A2", "A3").index(nm)] = draws[:, 6 + j]
+            A[:, _ng.A_AXES.index(nm)] = draws[:, 6 + j]
     return OrbitEnsemble(fit, draws[:, :6], np.ones(len(draws)), fit.epoch_tdb, "covariance",
                          nongrav_A=A)
 
@@ -312,7 +311,8 @@ def _sr(fit, n):
     Robs = np.array(list(_os.observer_positions_batch(
         list(times), [o["obscode"] for o in sub], _os.load_obscodes())))
     t0 = float(Time(times[0], format="jd", scale="utc").tdb.jd)
-    sra, sdec = ctx.get("sigma_ra"), ctx.get("sigma_dec")
+    from pyroorb.arc_extend import reported_sigmas
+    sra, sdec = reported_sigmas(ctx)
     sigmas = None
     if sra is not None and sdec is not None and len(sra) == len(mask) == len(sdec):
         sigmas = np.column_stack([np.asarray(sra, float)[mask], np.asarray(sdec, float)[mask]])

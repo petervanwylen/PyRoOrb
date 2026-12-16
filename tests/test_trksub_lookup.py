@@ -297,3 +297,30 @@ def test_the_export_cache_refuses_the_same_way(monkeypatch):
     monkeypatch.setattr(osrc, "fetch_observations", lambda d, oc: (list(FV237), meta))
     with pytest.raises(ValueError, match="ZZ00001@954/2009-06-20"):
         fitcache.get_by_desig("ZZ00001, 2016 FV237", {})
+
+
+def test_several_trksubs_are_fetched_at_once_and_kept_in_order(monkeypatch):
+    """Each trksub waits on the NEOCP and then the replica, so a link of two waited twice as
+    long as one. They overlap now (the barrier only opens when both are in flight), see the
+    caller's deadline, and come back under their own ids."""
+    import threading
+    from pyroorb import deadline
+    both = threading.Barrier(2, timeout=10)
+    bounded = []
+
+    def fake(d, obscodes, cache_dir, prefer_ades, unresolved):
+        both.wait()
+        bounded.append(deadline.active() is not None)
+        if d == "ZZ00001":
+            unresolved[d] = ["a choice"]
+            return [], [], None
+        return [{"designation": d}], [], "SBN"
+
+    monkeypatch.setattr(osrc, "_fetch_temporary", fake)
+    unresolved = {}
+    with deadline.deadline(60):
+        got = osrc._fetch_temporaries(["H501193", "ZZ00001"], {}, None, True, unresolved)
+    assert list(got) == ["H501193", "ZZ00001"]
+    assert got["H501193"] == ([{"designation": "H501193"}], [], "SBN")
+    assert unresolved == {"ZZ00001": ["a choice"]}
+    assert bounded == [True, True]

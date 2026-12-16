@@ -126,14 +126,72 @@ def test_times_and_angles_in_every_accepted_spelling():
     assert ra == "04 09 32.40" and dec == "-05 06 07.0"
 
 
+def test_the_antipode_of_a_field_is_not_in_the_field():
+    # the tangent-plane projection maps the far hemisphere back onto the near one: an object
+    # the quick pass always passes on (no margin) was listed 41" from a field 180 deg away
+    dx, dy = check.offsets_arcsec(150.0, 12.0, 150.01, 12.01)
+    assert abs(dx - 35.2) < 0.1 and abs(dy - 36.0) < 0.1
+    for ra, dec in ((329.99, -12.005), (330.0, -12.0), (250.0, 0.0), (60.0, -30.0)):
+        dx, dy = check.offsets_arcsec(150.0, 12.0, ra, dec)
+        assert np.isinf(dx) and np.isinf(dy)
+    dx, _ = check.offsets_arcsec(150.0, 12.0, np.array([150.01, 330.0]), np.array([12.0, -12.0]))
+    assert np.isfinite(dx[0]) and np.isinf(dx[1])
+
+
+def test_pluto_is_placed_by_the_ephemeris_not_by_integration():
+    # ASSIST carries Pluto as a massive body: a test particle on its catalogue orbit is thrown
+    from pyroorb import products
+    ep = 2461200.5
+    s = products.body_states("pluto", [ep])[0]
+    off = s + np.array([1.5e-5, 0.0, 0.0, 0.0, 0.0, 0.0])          # 2,200 km, as the MPC's orbit
+    rows = []
+    for name, st in (("134340", off), ("2099 XX1", off)):
+        q, e, T, P, Q = conic.elliptic_elements(st[:3], st[3:], ep)
+        incl, node, peri = (float(np.atleast_1d(x)[0]) for x in conic.angles(P, Q))
+        rows.append((name, "", {"q": float(q[0]), "e": float(e[0]), "i": incl, "node": node,
+                                "peri": peri, "T": float(T[0]), "epoch": ep, "H": -0.5,
+                                "G": 0.15, "U": 0.0, "nopp": 100.0}, catalogue.KIND_ASTEROID))
+    cat = catalogue.Catalogue.from_rows(rows)
+    times = np.array([ep + 15.0, ep + 180.0])
+    truth = products.body_states("pluto", times)
+    out = check.integrate(cat, np.array([0, 1]), times, ep)
+    assert np.abs(out[0] - truth).max() == 0.0
+    thrown = np.linalg.norm(out[1, :, :3] - truth[:, :3], axis=1)
+    assert thrown[0] > 0.01 and thrown[1] > 0.1                    # au: the same orbit, integrated
+    assert check.ephemeris_rows(cat, np.array([1])) == []
+    assert check.ephemeris_rows(cat, np.array([1, 0])) == [(1, "pluto")]
+
+
 # --------------------------------------------------------------------------- the margin
 def test_the_margin_grows_with_time_from_the_epoch_and_never_falls():
-    dts = np.linspace(0, 900, 400)
-    m = check.relative_margin(dts)
-    assert m[0] == 0.0
-    assert np.all(np.diff(m) >= 0)
-    assert check.relative_margin(-120.0) == check.relative_margin(120.0)
-    assert check.relative_margin(450.0) == pytest.approx(0.14)
+    for cls, last in ((check.EARTH, 450.0), (check.GIANT, 1100.0), (check.CALM, 1825.0)):
+        m = check.relative_margin(np.linspace(0, last, 400), cls)
+        assert m[0] == 0.0 and np.all(np.diff(m) >= 0)
+        assert check.relative_margin(-120.0, cls) == check.relative_margin(120.0, cls)
+        assert np.isfinite(check.relative_margin(last, cls))
+        assert check.relative_margin(last + 1.0, cls) == np.inf        # never extrapolated
+    assert check.relative_margin(450.0, check.EARTH) == pytest.approx(0.37)
+    assert check.relative_margin(1100.0, check.GIANT) == pytest.approx(0.50)
+
+
+def test_each_class_of_orbit_has_its_own_margin():
+    # clear of the Earth and of Jupiter: 15x tighter, measured to 1825 days
+    assert check.orbit_class(2.0, 0.1) == check.CALM
+    assert check.orbit_class(1.2, 0.1) == check.EARTH                 # reaches the Earth
+    assert check.orbit_class(3.0, 0.3) == check.GIANT                 # reaches Jupiter
+    assert check.orbit_class(2.0, 1.01) == check.GIANT                # unbound
+    assert check.orbit_class(0.9, 1.01) == check.EARTH
+    assert list(check.orbit_class([2.0, 1.0, 5.0], [0.1, 0.1, 0.05])) == [
+        check.CALM, check.EARTH, check.GIANT]
+    dts = np.array([15.0, 100.0, 450.0])
+    calm = check.relative_margin(dts, check.CALM)
+    assert (calm < check.relative_margin(dts, check.EARTH)).all()
+    assert (calm < check.relative_margin(dts, check.GIANT)).all()
+    assert check.relative_margin(450.0, check.CALM) == pytest.approx(8.7e-3)
+    assert check.relative_margin(-1825.0, check.CALM) == pytest.approx(0.34)
+    assert list(check.relative_margin(600.0, np.array([check.CALM, check.EARTH, check.GIANT]))
+                ) == [pytest.approx(0.02 + 0.009 * 60 / 90), np.inf,
+                      pytest.approx(0.20 + 0.05 * 60 / 90)]
 
 
 # --------------------------------------------------------------------------- tracklets

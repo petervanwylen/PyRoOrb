@@ -1666,6 +1666,10 @@ class ItfConfig:
     db_index_user: str = "itf"                 # owns the itf schema
     db_index_password: str | None = None
     db_index_password_env: str = "ITF_DB_PASSWORD"
+    # The server ends an index-role session idle this long INSIDE a transaction, seconds
+    # (0 = never): it would hold its table locks for as long as it hangs. Only time
+    # BETWEEN statements counts, and the maintenance jobs pause for well under a minute.
+    db_index_idle_tx_timeout_sec: int = 600
 
     # ---- submission (always dry-run unless explicitly enabled) -------------
     # The submitter identity goes to the MPC in the identification document.

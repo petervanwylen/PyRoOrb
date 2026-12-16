@@ -88,6 +88,15 @@ pre{white-space:pre-wrap;line-height:1.35}
 .meta{color:#8b949e}"""
 
 
+def _satellite_block(fit):
+    """A satellite's elements about its planet, for the pseudo-MPEC; '' for any other object."""
+    if not getattr(fit, "center", None):
+        return ""
+    from pyroorb import egress, planetocentric
+    note = f"\n  Note: {egress.HELD_NOTE}" if fit.center_held else ""
+    return "\n" + html.escape(planetocentric.report(fit, fit.center) + note)
+
+
 def _elements_block(d):
     """find_orb-style orbital-elements listing with per-element 1-sigma uncertainties."""
     def sig(name, fmt):
@@ -219,6 +228,7 @@ def pseudo_mpec(fit):
         _undetermined_caveat(fit),
         "<pre>",
         _elements_block(d),
+        _satellite_block(fit),
         "</pre>",
         "<h2 id='stations'>Observatory details</h2><pre>",
         "\n".join(stations),

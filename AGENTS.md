@@ -7,6 +7,13 @@ only with a measurement, and update its line here when you do.
 ## Layout (`src/pyroorb/`)
 
 - `fit_object.py` — orchestration, combined objects, `FittedOrbit`; `cli.py` — the command line.
+  `ephembody.py` — the orbit of an object that is a body of the ephemeris (Pluto): DE440, not a fit.
+- `centering.py` — which body an orbit is about: a named or detected planet, and the fit that
+  follows; `satfit.py` — the search about a planet; `ngscreen.py` — the screens before
+  asteroid nongrav discovery; `ngdiscover.py` — which nongrav model, if any: comet and asteroid
+  discovery, its verification, polish and comet record; `yarkovsky.py` — the second asteroid
+  test (3 sigma, size-checked); `lagforce.py` — the comet force with a perihelion offset DT.
+- `fixedmodels.py` — the hand-kept list of objects whose nongrav model is fixed in advance.
 - `iod.py` — start-arc selection + Gauss/Väisälä/Herget IOD; `basinaudit.py` — the post-fit
   wrong-basin audit of a single-apparition fit.
 - `arc_extend.py` — extension, outlier rejection, cluster activation, single-night dropping.
@@ -50,7 +57,7 @@ only with a measurement, and update its line here when you do.
   defaults call the engine exactly as before under `perturbers="off"`
   (`test_fit_options_reach_the_engine_unchanged`); with the screen on (`"auto"`, `"all"`, the
   default) the engine fits gravity, `refine_perturbers` settles the field, and nongrav discovery
-  runs after it (`fit_object.discover_nongrav_after_field`; see the order rule below).
+  runs after it (`ngdiscover.discover_nongrav_after_field`; see the order rule below).
 
 ## Testing
 
@@ -119,7 +126,11 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   ONLY after the whole fan failed — acting on it mid-scan causes wrong links; there its
   'unlikely' last-resort picks stay in the field and get trialled.
 - **Fits ADES, administers OBS80** (`itf/obsreg.py` `AdesRegistry`; full band matters).
-  The document names a tracklet by the DB `trksub` column, not cols 6-12 (`linkage.db_trksubs`).
+  The document names a tracklet by the DB `trksub` column, not cols 6-12 (`itf/tracknames.py`,
+  `name_tracklets`, run by `build_linkage` itself: the caller's map, the fit's ADES trkSub, then
+  the database). One nothing can name marks its link (`tracknames.MARK`): `submit_linkage`
+  refuses it, and only a person who saw the caution clears the mark (`accept_printed_names`).
+  A NEOCP line keeps its NEOCP id (its trkSub is the submitter's own label).
 - **Memory**: `sweep_min_free_mb` 1000 scaled by `memory.sweep_floor_mb`; concurrent
   searches derived in `web/capacity.py` (`PYROORB_ITF_MAX_RUNNING`); slots released by
   worker liveness (`_itf_reap`). Capacity messages never join `warnings`.
@@ -134,7 +145,7 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 - **Flat field** (`search.flat_field`: best likely P < 0.15, linear corridor): 30 singles and barren-take backtracking at ANY depth, not only depth 0. A take reached by resuming after a barren one never restarts the no-progress clock (`TrialQueue.resumed`).
 - **Terminal LOV fan** (`ItfConfig.terminal_fan`): a linear recursion ending on an orbit still at U >= `variant_corridor_U` scans the LOV fan from it, once per search, only from a take the vet calls reviewable (`_terminal_fan_due`), never inside a variant round (`SearchContext.terminal_fan_done`). A link the take's vet accepts is transmitted only if the fan does not supersede it (`_release_held`).
 - **A collapsed terminal fan from a LINKED take CAN be skipped** (`ItfConfig.one_variant_fan="linked"`, `SearchContext.fan_from_linked`; default "always", every collapsed fan runs): measured, those from a LINKED take changed no verdict in 210 but added 3 tracklets, and no tracklet may be lost.
-- **A single tracklet seeds the ITF by statistical ranging** (`itf/srsearch.py`, `sr_search`): seed + candidate attributable = a 2-dof test over a bound (log rho, rhodot) family, the seed's attributable from ONE night even when a short arc has two or three (`srsearch.seed_night`: a line through two nights missed by 2-40" under a 0.2"/day sigma and screened every true tracklet out; the other nights are judged by the engine fits, which pardon only what a 2+-night seed's own fit rejects, `srsearch._passes`); ranked with a vagueness term (a two-observation tracklet's loose rate fits anything) and a capped population prior (where to look only); a pair is accepted in RANKING order, never by lowest engine chi2/dof (6-8 obs vs 6 parameters fit anything), a triplet only at 6-dof chi2 <= `trip_chi2_max`; a proposal holding the seed's own detections is never fitted (`search.own_lines`, as the regular search's `own_detections`). It runs only when the seed fixes no distance (`srsearch.needs_sr`: one night, or a seed whose own fit `constraint.assess` calls unconstrained, at any length; a seed past `ROUTE_MAX_FIT_ARC_DAYS` is not fitted): on 80 real short seeds 49 already fixed one, and there the regular search linked 48/1/0 (correct/wrong/none) against SR's 43/2/4. Its link is a hypothesis: `sr_then_itf` hands it to the full ITF search (`sr_then_apparition`, bounded to the seed's apparition, is the NEOCP monitor's first step only), where the link rides in the SEED unjudged -- a sender must judge it: the web submits a find meeting the ITF-to-ITF minimums (`srsearch.itfitf_check` = `mpcrules.check`). ONE chimera rule, by night count, warns on every linkage the ITF shows (`srsearch.chimera_warnings`, attached by the regular search to each answer, `search._attach_chimera_warnings`, and by the single-tracklet find, `chimera_warnings_short_seed`, ONCE -- the search it seeds attaches none, `itf_search(chimera_check=False)`): 1-2 nights the 2-3 night chimera guard (arc caps 2 nights <= 4 d / 3 nights <= 15 d + a relaxed leave-out on every judged tracklet -- the seed's own included for a single-tracklet find, the added ones for a regular result), 3 nights the guard AND the link scorers, 4+ nights the link scorers alone (`itf/linkscore.py`: optional judges found like web add-ons; a guard or scorer that cannot run, or a chimera check that fails, never objects but has not confirmed: a `srsearch.CHECK_NOT_RUN` warning on every surface, which a sender trusting links by default need not count, `srsearch.not_run`; the single-tracklet find's link at 4+ nights, which no search gate judged, when no scorer can score it is `srsearch.UNJUDGED`, a not-run warning -- never the guard). Measured on 95 hand-offs: at 4+ nights the guard kept 27/44 true linkages for one chimera the search's own gates let through. A chimera warning is a warning only: shown, acknowledged before a person submits, blocking only where any warning already blocks.
+- **A single tracklet seeds the ITF by statistical ranging** (`itf/srsearch.py`, `sr_search`): seed + candidate attributable = a 2-dof test over a bound (log rho, rhodot) family, the seed's attributable from ONE night even when a short arc has two or three (`srsearch.seed_night`: a line through two nights missed by 2-40" under a 0.2"/day sigma and screened every true tracklet out; the other nights are judged by the engine fits, which pardon only what a 2+-night seed's own fit rejects, `srsearch._passes`); ranked with a vagueness term (a two-observation tracklet's loose rate fits anything) and a capped population prior (where to look only); a pair is accepted in RANKING order, never by lowest engine chi2/dof (6-8 obs vs 6 parameters fit anything), a triplet only at 6-dof chi2 <= `trip_chi2_max`; a proposal holding the seed's own detections is never fitted (`search.own_lines`, as the regular search's `own_detections`). It runs only when the seed fixes no distance (`srsearch.needs_sr`: one night, or a seed whose own fit `constraint.assess` calls unconstrained, at any length; a seed past `ROUTE_MAX_FIT_ARC_DAYS` is not fitted): on 80 real short seeds 49 already fixed one, and there the regular search linked 48/1/0 (correct/wrong/none) against SR's 43/2/4. Its link is a hypothesis: `sr_then_itf` hands it to the full ITF search (`sr_then_apparition`, bounded to the seed's apparition, is the NEOCP monitor's first step only), where the link rides in the SEED unjudged -- a sender must judge it: the web submits a find meeting the ITF-to-ITF minimums (`srsearch.itfitf_check` = `mpcrules.check`). ONE chimera rule, by night count, warns on every linkage the ITF shows (`srsearch.chimera_warnings`, attached by the regular search to each answer, `search._attach_chimera_warnings`, and by the single-tracklet find, `chimera_warnings_short_seed`, ONCE -- the search it seeds attaches none, `itf_search(chimera_check=False)`): 1-2 nights the 2-3 night chimera guard (arc caps 2 nights <= 4 d / 3 nights <= 15 d + a relaxed leave-out on every judged tracklet -- the seed's own included for a single-tracklet find, the added ones for a regular result), 3 nights the guard AND the link scorers -- on a single-tracklet find the leave-out objects only where it can judge (`chimera_guard(scored=True)`: a tracklet predicted looser than 10" is passed over when digest2 gives it a NEO score >= 15, `GUARD_MIN_NEO_SCORE`, and the scorers then answer by their stricter bar, mislinkage < 0.01, `itf.linkscore.judge(unvouched=True)`; with no scorer's verdict its refusal stands; of 15 true three-night links of two-night seeds the leave-out confirmed none, the nine inside the cap scored <= 0.0045 with digest2 43-81, and the 10 false ones all spanned 26-60 d, scored >= 0.90, nine with digest2 under 15; a regular search's three-night result is asked on every tracklet as at two nights), 4+ nights the link scorers alone; a scorer's objection to a single-tracklet find is asked again without the one seed observation the fit gains most from leaving out (`srsearch.set_aside_own`: it cleared 3 of 9 true links and none of 10 false) (`itf/linkscore.py`: optional judges found like web add-ons; a guard or scorer that cannot run, or a chimera check that fails, never objects but has not confirmed: a `srsearch.CHECK_NOT_RUN` warning on every surface, which a sender trusting links by default need not count, `srsearch.not_run`; the single-tracklet find's link at 4+ nights, which no search gate judged, when no scorer can score it is `srsearch.UNJUDGED`, a not-run warning -- never the guard). Measured on 95 hand-offs: at 4+ nights the guard kept 27/44 true linkages for one chimera the search's own gates let through. A chimera warning is a warning only: shown, acknowledged before a person submits, blocking only where any warning already blocks.
 - Faint cut `ItfConfig.mag_limit` 23.5 (`--mag-limit`/`--thorough`); UI fetches defaults
   from `/api/itf_defaults`, never hard-codes them. The DEFAULT is deepened per object to
   1 mag past its brightest predicted V since 1995 (`ephem.faint_cut`); a typed cut
@@ -168,6 +179,16 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   entries and holds the cache under `PYROORB_CACHE_MAX_MB`, default 2000; reference data never trimmed).
 - **One copy per detection** (`obs_sources.dedup_observations`, predicate
   `orbit_common.same_detection`): station+instant+sky; published designation wins.
+- **Pluto is never fitted: its orbit is DE440's** (`ephembody.orbit`, asked by
+  `fit_object.fit_orbit` for any request `guards.requests_pluto` recognises): the integrator
+  carries Pluto as a mass, and a particle on its orbit is thrown (the catalogue orbit, 2,200 km
+  from DE440's Pluto, is 179" off after 15 days). The delivered `FittedOrbit` has the
+  ephemeris as its backend (`ephembody.EphemerisForce`: the Pluto system barycentre, within
+  0.1" of the planet), so residuals, ephemerides, propagation and a change of epoch all read
+  DE440; observations within the rejection limit of it are the included ones, one pass.
+  Nothing was solved: zero Jacobian, no sigmas, no U, no residual banner, and no step refits it
+  (`FittedOrbit.ephemeris_body`). The sky check reads the same body for its row
+  (`skycheck.check.EPHEMERIS_BODIES`). Measured on 11,584 observations 1914-2026: rms 0.37".
 - **A perturber is never fit inside itself** (`force_assist.perturbers_off_for`,
   ContextVar): one of the 16 is EXCLUDED from the field (its GM zeroed in its own cached
   Ephem, `_masked_ephem`), the other 15 stay; `SelfExcludedForce` rides on the fit's ctx.
@@ -186,7 +207,9 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   > `EXCEPT_MIN_RESID_ARCSEC` off; a lone dropped detection, however far off, and anything nearer
   are bad astrometry kept with the object, and a tracklet the body's own record
   rejects too (`preexisting_exception`) is set aside where the list is built
-  (`_identify_pass`), so the record, the shape and the code read one list.
+  (`_identify_pass`), so the record, the shape and the code read one list. A 'y2' is shown,
+  never sent (the document cannot say "except"), unless the object is a NEO or on the NEOCP
+  (`ident_check.exceptions_sendable`): the MPC resolves by hand the document it refuses.
 - **An identification is held to the ITF submission floor** (`ident_check.itf_muster_problem`,
   asked by `linkage_verdict`): the MPC night profile (`mpcrules.opp_profile_counts_ok`) and the
   anchor apparition (`anchor.anchor_problem_points`) on the kept observations, NEOs waived
@@ -243,6 +266,10 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   `fit_object.with_force_model` (backend, evaluator, `fit.asteroids` and label move together);
   `forcemodel.excluded_body` is the one test for a self-exclusion. Never infer the model from
   the `force_model` label.
+- **A fit's sigmas are read from its evaluator** (`arc_extend.reported_sigmas`; `_build_orbit`,
+  the range profile, SR, the perturber screen): they are corrected in place during a fit, and a
+  second reference kept on the ctx went stale when an evaluator got arrays of its own (2016
+  GW221: a re-solve read 0.80 for the orbit its first fit showed at 0.64). The ctx holds none.
 - **Published-orbit seed** for >500 obs / >5 opps (`mpc_orbit.py`,
   `fit_object._fit_from_mpc_seed`, fetched in CLI/web only). Comet fallbacks:
   `_catastrophic_seeded_alternative`, `_comet_extend_apparitions` (prefer recent apparitions;
@@ -278,28 +305,114 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   (`LOV_W0_MAX`, two holdouts), kept if bound, e < 0.9 and within 1.5x the rms
   (`popprior.most_probable_lov_fit`); an asked-for orbit is judged by its ARC (`optin_source`, set by
   `popprior.most_probable_fit`, honoured by `constraint.assess`).
+- **A range-profile node is solved along its limits, not against them** (`rangescan.profile`): the
+  escape speed and q = 0.03 au are followed with a smooth penalty once a free solve crosses them
+  (stopped at the edge, nodes came out up to thousands of chi2 high), and residuals and Jacobian
+  share one integration (`forward_model.predict_radec_multi`). Measured on 203 fixture tracklets
+  against the one-trial-at-a-time solver: 4.3x less CPU, every determined / not determined verdict
+  the same, 40 nodes lower by > 0.01 and 5 higher (only one by more than 0.1).
 - **Asteroid nongrav discovery gates on q < 1.4 au**, not a (`NONGRAV_Q_MAX_AU`; drift is earned at perihelion).
-- **Perturbers before nongravs** (`fit_object.discover_nongrav_after_field`): a perturber is
+- **Perturbers before nongravs** (`ngdiscover.discover_nongrav_after_field`): a perturber is
   known physics with a known mass and no free parameter, so the asteroid field is settled first
   and a nongrav model must earn its place in that field -- A1/A2 found first could absorb an
   encounter the screen then never sees (it skips nongrav fits). One stage for the public
   `fit_orbit`, the CLI and the web: comet then asteroid discovery, then `post_discovery_tail`
   (radar refine, reclaim, delivered verification, radar rows passed as `_finalize` passes them).
   The internal `fit_object.fit_orbit` (goldens, ITF trials) keeps discovery inside `_finalize`.
-- **Nongrav discovery by BIC** (`_ng_choice`, `NONGRAV_BIC_MARGIN` 15; comet ladder
+- **A nongrav term is kept only when the data cannot do without it** (`_parsimony_choice`,
+  `_comet_step_justified`: BIC margin 15 + nested F-test over the BEST smaller model accepted,
+  gravity first; a level that is not justified is skipped, not a wall). Comet models: comet1
+  (A1) and comet_a2 (A2) compete on chi2, then comet2, comet3; every model is fitted, each
+  seeded from every smaller one (55P: comet2 from comet_a2 alone stayed at chi2 4304, from
+  comet1 2358). Asteroid upgrades (srp2, srp3) clear the margin over the pick too
+  (`_ng_choice._beats`). 2010 HY22 delivered A1+A2 with A1 at 1.2 sigma; now A2 alone.
+- **The comet extension runs whenever its trigger holds** (`discover_comet_nongrav`: whole
+  apparitions stranded by gravity, gravity catastrophic on the full arc); the whole-arc and the
+  apparition-wise results are then compared by `_holds_record_better`.
+- **A comet keeps its apparitions** (`_holds_record_better`, between two out-gassing orbits of a
+  comet fitted to different observations): the orbit holding more apparitions (at least
+  half of each one's observations) wins, with the residuals that costs; the capped chi2 over ALL
+  observations (`_capped_chi2`) decides between equals; a catastrophic orbit holds none. By capped
+  chi2 alone 31P went from 36 oppositions at 2.8 sigma to 15 at 1.0, 43P from 23 to 12.
+- **A comet's last rejection limit is scaled by its own rms** (`ngdiscover.hold_comet_record`;
+  `PYROORB_COMET_RECORD=0` off): no constant A1, A2, A3 is good to the observations' errors over many
+  returns, and a limit in plain sigmas prunes whole apparitions the orbit follows at 4 sigma. The
+  settle is kept only when it holds the record better; a larger model must hold more apparitions AND
+  lower the capped chi2 by 15 per added term. Of 276 comets none lost an apparition it held and 38
+  gained one or more (65P 42 -> 50 oppositions).
+- **A perihelion offset DT is never chosen automatically** (`comet_dt`: A1, A2, A3 and DT, days, positive
+  = activity peaks after perihelion, JPL's sign; `lagforce.py`): the user names it (`--nongrav
+  comet_dt`, the web menu, the API). Held to the rule above it was justified on 147 of 235
+  comets but did not predict: refitted without their first or last apparition, it placed that
+  apparition better than comet3 in 37 of 80 cases and twice as badly in 18.
+- **A discovered comet orbit must hold the record better than the orbit it replaces**
+  (`_record_refusal`: by the apparitions it holds OR by its capped chi2; asked of the comet path's delivery and of an
+  asteroid law delivered on a cometary designation; never of an asteroid, where it refused a
+  13-sigma A2 on (363505)), else the incoming orbit stands: 273P's comet3 at 6.0" on 848 obs had
+  replaced a gravity orbit at 0.64" on 1091. A refused model's values are recorded under
+  `refused` (`_withdraw`), never as the orbit's; a better GRAVITY orbit met on the way is handed
+  back (`_keep_better_gravity`), except for a radar orbit, and never an unbound one for a bound one.
+- **A comet model on the Tisserand trigger alone answers to the asteroid path**
+  (`_run_nongrav_discovery`): its A1 must be positive (`_comet_phys_ok`); where the asteroid
+  path examined the object (q < 1.4 au, multi-opposition), at equal size the asteroid model
+  stands unless the comet law is better by 15 in chi2 (`_cross_family_pick`), and where it
+  declined, the comet model must beat its same-size asteroid law by 15
+  (`_comet_beats_counterpart`). A cometary designation's comet model stands as found.
+- **A listed object's nongrav model is fixed, never discovered** (`fixedmodels.FIXED_MODELS`, a
+  hand-kept list; hook in `ngdiscover._run_nongrav_discovery`, so every surface): the mask is
+  settled with the force active (`_fit_fixed_model`: on gravity's mask 2016 GW221 kept 218 of 234,
+  settled 232), and neither the delivered verification nor the polish may change the model. Not
+  under gravity-only, a named model, or a request naming a different object too. Nothing adds
+  entries automatically. An entry may be `fixedmodels.GRAVITY`, no force and none looked for:
+  (433) Eros passes the 3-sigma test, but its obliquity of 89 degrees leaves almost no drift. List
+  every designation the fetch returns (Eros: A898 PA, 1956 PC), or the entry is missed.
+- **Nongrav discovery by BIC** (`_ng_choice`, `NONGRAV_BIC_MARGIN` 15; comet models
   `_comet_step_justified`); negative A1 refused; exact 0.0 = stall; marginal models
   jackknife-verified (`nongrav_jackknife_detail`, by tracklets, never warm-started).
   A comet delivery with |A3| > 3 |A1| (`nongrav.comet_ratio_warning`,
   `COMET_A3_A1_ADVISORY_RATIO`; no published JPL comet solution exceeds it) carries an advisory
   that the fitted ratio is not trusted -- information only, never a selection rule.
-- **A discovered nongrav orbit is polished once it is finished** (`fit_object.polish_nongrav_delivery`,
-  end of `discover_nongrav_after_field`; `PYROORB_NG_POLISH=0` off): the same model on the same
-  obs, full-budget LM rounds from its own result, a second epoch (the median included obs) when
-  the last round still gains, kept only when lower; past `NONGRAV_BIC_MARGIN` a comet's rung is
-  asked again against converged neighbours. Radar orbits are left alone. Only the FINISHED orbit:
-  a re-seed loop on refits inside discovery made two objects worse. Of 48 measured, two had
-  stopped short (43P comet3 at 7931 -> comet2 at 5938, JPL's model; 2007 XB23 57 -> 31); the
-  other 46 unchanged; +2.4% CPU.
+- **An asteroid the strict discovery leaves in gravity is asked a second, narrower question**
+  (`yarkovsky.discover`, called by `ngdiscover._ask_yarkovsky`; `PYROORB_YARKOVSKY_3SIGMA=0` off):
+  A2 alone is kept at 3 sigma (a gain of 9 in the capped chi2) when |A2| is at most twice what the
+  Yarkovsky effect should give a body of that H (Bennu scaled by size). An A2 its size does not
+  allow, and any other model, has only the strict test (BIC margin 15, 8% raw rms). Gravity and
+  Yarkovsky each choose their own observations, over the whole record, optical AND radar, each
+  started from the other; an A2-only 1/r² fit (from either test) whose A2 its size does not allow is shown as a
+  transverse force too strong for Yarkovsky, never as Yarkovsky (`yarkovsky.label`), and past 10 times
+  its size's maximum it is delivered under the comet law instead (`yarkovsky.comet_law_instead`, the
+  last step of discovery: same coefficient count, kept unless 1/r² fits better by 9; JPL's own split
+  on nine such asteroids, comet law at 18 times or more, 1/r² at 8.5 or less). On one shared mask the observations gravity rejects are the evidence
+  (2003 LN6: gain 2 on gravity's 76, 585 over all 199), and without the radar (1862)'s force gains
+  1 instead of 164. A radar object is always asked. An optical object
+  `ngscreen` skipped is solved only when `_Record.first_order_gain` (the same comparison, linear, one
+  integration) predicts 5 or more: ngscreen's own number reads 1 to 4 where the gain is 10 to 21
+  (2013 CA88, 2018 UX1, 523801, 523950), for it includes outliers, or omits what gravity rejected or
+  the asteroid field. A detection under 4 sigma is labelled marginal (`yarkovsky.label`).
+- **Every fitting Jacobian steps the state by `force_assist.state_steps`**, gravity,
+  nongrav and radar alike, and all integrate at 1e-6: once an
+  observation is more than 100 d from the epoch the step is fine (at 1.49e-8 an encounter bent it, a
+  9% wrong column on 2008 NA, and solves stopped short, (5604) at chi2 1031 where 562 is the minimum,
+  which read as a force); within 100 d it stays 1.49e-8, because there rounding swamps a fine step
+  (two- and three-night fits ended higher on their valley). Measured against exact partials.
+- **Asteroid nongrav discovery is screened twice** (`ngscreen.screen`, `stage_stops`;
+  `PYROORB_NG_SCREEN=0` off): before round 1, one Jacobian with A1, A2, A3 free gives the chi2 a
+  linear step would remove (`linear_gain`); under `SCREEN_GAIN` 5 on a gravity fit at
+  chi2 per residual under `SCREEN_STRAIN` 1, on the FULL round-1 mask, no trial is fitted.
+  Inside each evaluation the two- and three-axis models are fitted only when A1 alone or A2 alone
+  gained `STAGE_DBIC` 10 over gravity. Both clauses of the first are needed (2007 XB23:
+  predicted 5, found 290, at chi2 per residual 5; a subsample reads low, (35107) 1.2 against 69).
+  Measured on 1212 objects (the fixtures and every object JPL lists with an A1, A2 or A3): the
+  largest values losing no delivered model are 6.5 (2012 TC4 at 7) and 12 (1999 SH10 at 13); re-run
+  with the screens, every delivered model and coefficient was unchanged. The gutted-apparition
+  tell stands the first screen down; the comet sequence is not screened.
+- **Every nongrav solve starts with its coefficients at zero, from a gravity orbit of the same
+  observations** (`fit_object.refine_nongrav`), each larger model also from the smaller ones
+  (`_ng_evaluate`). With the state steps above nothing more is needed: profile seeds, a bounded
+  full-step descent and a polish of the finished orbit were removed after changing 1 of 178 comets,
+  0 of 195 objects polished, and 1 of 174 objects solved from other starts. Only the delete-1
+  jackknife still buys a profile seed (`force_seed`): its subsets can run off (2007 XB23: chi2 93
+  where 4.2 is the minimum).
 - **A sub-model floor compares one evaluation path** (`_floor_sub_models`): a richer trial's
   restricted orbit against the sub-model's own solution, never against the delivered chi2 (the two
   integrations differ by 0.04-0.4% on 2008 NA, which broke the nesting of the records).
@@ -319,10 +432,17 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   locale default is cp1252 on Windows (`tests/test_text_encoding.py`).
 - **The sky check never misses through its quick pass** (`skycheck.check`): a two-body
   candidate test whose margin (`relative_margin`) is the measured two-body-vs-ASSIST maximum
-  x 1.5, as a position error relative to r, divided by the distance from the observer; orbits
+  x 1.5 over every catalogue orbit, as a position error relative to r, divided by the distance
+  from the observer. Three tables (`check.orbit_class`): orbits clear of the Earth and of
+  Jupiter (q >= 1.3 and aphelion < 4.0 au, 94%) are 15x better behaved and measured to 1825
+  days, those reaching the giant planets to 1100, those reaching the Earth to 450; past its
+  table an orbit is always integrated, never extrapolated (a dt^2 guess was exceeded by 23
+  orbits at 900 days). Orbits
   that pass within 0.2 au of the Earth carry a stored daily ASSIST ephemeris instead
   (`catalogue.NEAR_AU`), old-epoch asteroids are integrated to the main epoch at build
-  (`catalogue.reosculate`). Every survivor is placed by ASSIST.
+  (`catalogue.reosculate`). Every survivor is placed by ASSIST. A position 90 degrees or
+  more from a field has no tangent-plane offset (`check.offsets_arcsec`: the projection put
+  an always-integrated object at a field's antipode inside the field).
 - **A tracklet is checked once, against ALL its positions** (`skycheck.identify`): match =
   mean offset <= 30" (comets 120") and motion rms <= 4" (+30% of the track for >= 10"/min);
   several matches identify only when the nearest is 3x and 2" nearer (`skycheck._choose`).
@@ -333,6 +453,22 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   it (daily states stored; never a heliocentric conic). Measured: median 0.5" from JPL Horizons
   over two years, 389 of 392 published satellite tracklets named, none wrongly. Without
   elements (no network, no cached copy) a check runs without them and says how many it had.
+- **A short-arc satellite orbit names nothing away from its observations**
+  (`natsat.trusted_span`): an orbit fitted to less than one revolution is trusted from one arc
+  length before its first observation to one after its last (measured: within 13" there, up
+  to 52" at two arc lengths, against a 30" tolerance); outside, the satellite is listed with
+  `orbit_uncertain` and is never a tracklet's identification. 75 of the 393 orbits are such.
+- **An orbit about a named planet is searched for there** (`satfit.py`; `center=`, the page's
+  "orbit about" menu, or the satellite's own designation, `packing.satellite_planet`): a scan of
+  the line-of-sight offset and rate on the best 40 days, widened one observing run at a time.
+  An arc that measures neither is HELD by a weak prior on the two (`Evaluator.prior`,
+  `fit.center_held`; unheld, one Saturn night solved 7 au away), and the page says so.
+- **The center lives in the fit's ctx** (`centering.set_center`), so every orbit rebuilt from it
+  keeps it; as an attribute alone it was lost at the first web Full step. The user's choice is
+  `meta["center_request"]`. The page's heliocentric / planet-centric switch drives the elements,
+  the 3D scene (`web/satview.py`: an integrated path, never the osculating ellipse advanced by
+  mean motion) and the exports (`egress` `about=`; MPCORB becomes the MPC's satellite line).
+  No asteroid screen and no nongrav discovery for an orbit about a planet.
 - **The sky check's reach is the caller's** (`max_days=` of `check_field` / `identify`, default
   no limit): beyond it a field raises `TooFarFromEpoch`, a tracklet comes back `refused` (no
   candidates, never a "no match"). Only the `/skycheck` web page caps its visitors, with
@@ -355,6 +491,13 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   back for a long one. One opposition keeps its in-arc epoch (best-determined elements; Tp the
   passage nearest the observations); so do nongrav, planetocentric and undetermined orbits and an
   epoch the user set (`epoch_chosen` on the ctx). The fit and every re-solve keep their own epoch.
+- **A restored session is a copy of the fit, never a rebuild** (`fit_object.private_ctx`,
+  `Evaluator.__deepcopy__`, asked by `engine_api.session_from_job` for every orbit of the
+  template): everything on a ctx and its evaluator is carried by deep copy and shared with
+  nobody, except the force backend, the observation records and a fresh base sim. State added
+  later is carried without being named; `tests/test_fitqueue_restore.py` compares every key and
+  attribute and lists the exceptions. Rebuilding from the observations lost, one at a time, a
+  station's widened sigmas, the screened field, a re-solve's sigmas and the radar rows.
 - **Fits go through the bounded pool** (`web/fitqueue.py`): single-flight by content,
   `restore` tokens (never a shared session), 180 s cooperative deadline
   (`deadline.py`, web-only, `DeadlineExceeded` is a `BaseException`). Every heavy endpoint

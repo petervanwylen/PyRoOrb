@@ -10,14 +10,20 @@ is answered in two passes.
    au, relative to the object's heliocentric distance r and growing with |t - epoch|
    (:func:`relative_margin`); divided by the object's distance from the observer it becomes an
    angle, so a nearby object is searched for over a correspondingly wider patch of sky. The
-   table is the largest error measured, times 1.5, between two-body and ASSIST over 125,000
-   asteroids and every comet at 15-day steps out to 450 days (with the near-Earth objects
-   below excluded); no measured case exceeds it.
+   table is the largest error measured, times 1.5, between two-body and ASSIST over EVERY
+   catalogue orbit (1.58 million, the near-Earth objects below excluded), both directions
+   from the epoch. There are three tables, because the error has three populations
+   (:func:`orbit_class`): an orbit that stays clear of the Earth and of Jupiter (94% of the
+   catalogue) is 15 times better behaved than the rest and is measured out to five years; one
+   that reaches the giant planets to 1100 days; one that reaches the Earth to 450. Past its
+   table an orbit is always passed on to the precise pass: nothing is extrapolated.
 
    Orbits that pass within 0.2 au of the Earth near the query time carry a stored daily
    ASSIST ephemeris (``catalogue.near_earth_states``): two-body is meaningless across an
    encounter, so the quick pass interpolates those states instead, with a fixed 1e-4 au
-   margin. Outside the stored window they are always passed on to the precise pass.
+   margin. Outside the stored window they are always passed on to the precise pass. (An
+   orbit whose encounter fell outside the window is not in that set; the measured table
+   includes those, to 450 days.)
 
    Queries are grouped in BIN_DAYS bins; the catalogue is propagated once per bin and carried
    to each query linearly (heliocentric), the acceleration term bounding that step's error.
@@ -25,7 +31,8 @@ is answered in two passes.
 2. **Precise pass** (:func:`_precise`). The survivors are integrated with ASSIST (DE440
    planets, Moon, GR) from their epoch -- or from the nearest stored state -- to every time the
    query needs, and placed as seen by the observer with light-time correction (astrometric
-   J2000 positions, the frame of reported astrometry).
+   J2000 positions, the frame of reported astrometry). Pluto, a massive body of that
+   ephemeris, is read from it (``EPHEMERIS_BODIES``).
 
 Times in are UTC Julian dates; the catalogue's TT and ASSIST's TDB differ from each other by
 milliseconds, which no position here resolves.
@@ -49,21 +56,46 @@ _CHUNK = 1500                       # particles per ASSIST simulation (cost grow
 PRECISE_GROUP = 32                  # queries integrated together: bounds the (rows, times, 6)
                                     # state array to tens of MB however large the input
 
-# Two-body vs ASSIST position error relative to r, max over the measured sample x 1.5, at
-# |t - epoch| in days; linear between the knots (above the measured curve, which is convex),
-# growing as dt^2 beyond the last one.
-_MARGIN_DT = np.array([0.0, 15.0, 30.0, 60.0, 90.0, 120.0, 165.0, 210.0, 300.0, 450.0])
-_MARGIN_REL = np.array([0.0, 9.6e-5, 8.3e-4, 2.5e-3, 4.7e-3, 5.0e-3, 9.2e-3, 1.5e-2,
-                        7.2e-2, 0.14])
+# Two-body vs ASSIST position error relative to r, max over every catalogue orbit of the
+# class x 1.5, at |t - epoch| in days; linear between the knots; infinite past the last one,
+# where the class's worst case exceeds the whole distance (never extrapolated: a dt^2 guess
+# from 450 days was exceeded by 23 orbits at 900).
+EARTH, GIANT, CALM = 0, 1, 2
+# CALM: perihelion beyond the Earth's reach, aphelion short of Jupiter's (4.0 au is three Hill
+# radii inside Jupiter's perihelion); 1.48 of 1.58 million. GIANT: the other orbits that
+# cannot reach the Earth. EARTH: q < NEAR_Q_MAX and no encounter in the stored window.
+CALM_APHELION_MAX = 4.0
+_MARGIN_DT = np.array([0.0, 15.0, 30.0, 60.0, 90.0, 120.0, 165.0, 210.0, 300.0, 450.0, 540.0,
+                       630.0, 730.0, 900.0, 1100.0, 1300.0, 1500.0, 1825.0])
+_MARGIN_REL = {
+    EARTH: np.array([0.0, 1.1e-4, 8.4e-4, 2.5e-3, 4.7e-3, 5.1e-3, 9.3e-3, 1.5e-2, 7.3e-2,
+                     0.37]),
+    GIANT: np.array([0.0, 1.1e-4, 4.4e-4, 1.9e-3, 4.2e-3, 7.3e-3, 1.5e-2, 3.4e-2, 7.8e-2,
+                     0.16, 0.20, 0.25, 0.30, 0.38, 0.50]),
+    CALM: np.array([0.0, 7.4e-6, 2.7e-5, 1.1e-4, 2.4e-4, 4.3e-4, 8.2e-4, 1.4e-3, 2.9e-3,
+                    8.7e-3, 2.0e-2, 2.9e-2, 5.3e-2, 9.9e-2, 0.18, 0.19, 0.25, 0.34]),
+}
 
 
-def relative_margin(dt_days):
+def orbit_class(q, e):
+    """EARTH, GIANT or CALM for each orbit: which bodies it can come near."""
+    q, e = np.asarray(q, float), np.asarray(e, float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        aphelion = np.where(e < 1.0, q * (1.0 + e) / (1.0 - e), np.inf)
+    return np.where(q < _catalogue.NEAR_Q_MAX, EARTH,
+                    np.where(aphelion < CALM_APHELION_MAX, CALM, GIANT))
+
+
+def relative_margin(dt_days, cls):
     """The quick pass's position margin, as a fraction of the heliocentric distance, for an
-    orbit propagated two-body ``dt_days`` from its osculation epoch."""
+    orbit of class ``cls`` (:func:`orbit_class`) propagated two-body ``dt_days`` from its
+    osculation epoch. Infinite past the class's measured span."""
     a = np.abs(np.asarray(dt_days, float))
-    inside = np.interp(a, _MARGIN_DT, _MARGIN_REL)
-    beyond = _MARGIN_REL[-1] * (a / _MARGIN_DT[-1]) ** 2
-    return np.where(a <= _MARGIN_DT[-1], inside, beyond)
+    cls = np.asarray(cls)
+    out = np.full(np.broadcast(a, cls).shape, np.inf)
+    for c, rel in _MARGIN_REL.items():
+        out = np.where(cls == c, np.interp(a, _MARGIN_DT[:len(rel)], rel, right=np.inf), out)
+    return out
 
 
 # --------------------------------------------------------------------------- queries
@@ -200,7 +232,8 @@ def catalogue_at(cat, t, rows=None):
     P, Q = np.asarray(cat.P[sel]), np.asarray(cat.Q[sel])
     pos, vel = conic.state_at(q, e, T, P, Q, t)
     r = np.linalg.norm(pos, axis=1)
-    margin = relative_margin(t - np.asarray(cat.cols["epoch"][sel])) * r + MARGIN_FLOOR_AU
+    margin = (relative_margin(t - np.asarray(cat.cols["epoch"][sel]), orbit_class(q, e)) * r
+              + MARGIN_FLOOR_AU)
     if len(cat.near_index):
         all_rows = np.arange(len(cat)) if rows is None else np.asarray(rows)
         where = np.searchsorted(cat.near_index, all_rows)
@@ -359,7 +392,32 @@ def integrate(cat, rows, times, t_ref, two_body=False):
                                                  epsilon=force_assist.IAS15_EPSILON,
                                                  asteroids=False)
             out[kk] = np.transpose(st, (1, 0, 2))
+    for k, body in ephemeris_rows(cat, rows):
+        from pyroorb import products
+        out[k] = products.body_states(body, times)
     return out
+
+
+# A catalogued object that is itself a massive body of the integrator's ephemeris cannot be
+# integrated as a test particle: the particle starts on top of the mass and is thrown (Pluto:
+# its catalogue orbit starts 2,200 km from DE440's Pluto and is 179" off after 15 days, 34' in
+# half a year). Its state is read from the ephemeris instead (for Pluto the system barycentre,
+# within 0.1" of the planet).
+EPHEMERIS_BODIES = {b"134340": "pluto"}
+
+
+def ephemeris_rows(cat, rows):
+    """``[(index into rows, ephemeris body)]`` for the rows that are ephemeris bodies."""
+    own = getattr(cat, "_ephemeris_rows", None)
+    if own is None:
+        desig = np.char.strip(np.asarray(cat.desig))
+        own = {int(k): body for d, body in EPHEMERIS_BODIES.items()
+               for k in np.flatnonzero((desig == d) & (np.asarray(cat.kind)
+                                                       == _catalogue.KIND_ASTEROID))}
+        cat._ephemeris_rows = own
+    if not own:
+        return []
+    return [(k, own[int(r)]) for k, r in enumerate(np.asarray(rows)) if int(r) in own]
 
 
 @dataclass
@@ -441,13 +499,16 @@ def _precise(cat, queries, cand, two_body=False):
 
 def offsets_arcsec(ra_pred, dec_pred, ra_obs, dec_obs):
     """(dRA cos dec, dDec) in arcsec of observed minus predicted, on the tangent plane at the
-    prediction."""
+    prediction; infinite for a position 90 degrees or more away, which has no image on that
+    plane (the projection would put the antipode on the centre)."""
     a0, d0 = np.radians(ra_pred), np.radians(dec_pred)
     a, d = np.radians(ra_obs), np.radians(dec_obs)
     cosc = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(a - a0)
-    xi = np.cos(d) * np.sin(a - a0) / cosc
-    eta = (np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(a - a0)) / cosc
-    return xi * RAD_ARCSEC, eta * RAD_ARCSEC
+    with np.errstate(invalid="ignore", divide="ignore"):
+        xi = np.cos(d) * np.sin(a - a0) / cosc
+        eta = (np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(a - a0)) / cosc
+    near = cosc > 0.0
+    return (np.where(near, xi * RAD_ARCSEC, np.inf), np.where(near, eta * RAD_ARCSEC, np.inf))
 
 
 def separation_arcsec(ra1, dec1, ra2, dec2):

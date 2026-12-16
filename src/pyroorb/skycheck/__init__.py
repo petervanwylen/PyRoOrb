@@ -12,8 +12,10 @@ of its Natural Satellites Ephemeris Service, the NEO Confirmation Page):
 How the positions are computed (a two-body quick pass with measured margins, then numerical
 integration of the survivors) is in :mod:`pyroorb.skycheck.check`. Positions are best within a
 year of the catalogue's epoch (MPCORB re-osculates its orbits about twice a year): the quick
-pass's margins, measured to 450 days, grow beyond that, and the near-Earth ephemeris covers 400
-days before the catalogue was built to 60 days after.
+pass's margins are measured to 450 days for an orbit that reaches the Earth (1100 days for one
+reaching the giant planets, five years for the rest); an orbit past its measured span is
+always integrated, which is slow. The near-Earth
+ephemeris covers 400 days before the catalogue was built to 60 days after.
 """
 import math
 import os
@@ -23,6 +25,7 @@ import numpy as np
 
 from pyroorb.skycheck import catalogue as _catalogue
 from pyroorb.skycheck import check as _check
+from pyroorb.skycheck import natsat as _natsat
 
 DEFAULT_RADIUS_ARCMIN = 15.0        # MPChecker's default search radius
 TRACKLET_HOURS = 4.0                # a tracklet without an id: one station's obs of one object
@@ -217,7 +220,7 @@ class TrackletCheck:
         for c in self.candidates[:limit]:
             rows.append(f"  {'MATCH' if c['match'] else '     '} {c['designation']:<16} "
                         f"offset {c['mean_offset']:9.1f}\"  motion rms {c['motion_rms']:7.2f}\"  "
-                        f"V {c['mag']:5.1f}  {c['kind']}")
+                        f"V {c['mag']:5.1f}  {_kind_text(c)}")
         return "\n".join(rows)
 
 
@@ -231,7 +234,7 @@ _HEADER = (f"{'designation':<18}{'RA':>12}{'Dec':>12}{_DRA:>9}{_DDEC:>9}{_SEP:>9
 def _row_text(o):
     ra_s, dec_s = sexagesimal(o["ra"], o["dec"])
     mag = f"{o['mag']:6.1f}" if o["mag"] is not None and math.isfinite(o["mag"]) else "     -"
-    kind = o["kind"]
+    kind = _kind_text(o)
     if o.get("variants"):
         kind += f" ({o['in_field']}/{o['variants']} variants in field, spread {o['spread']:.0f}\")"
     elif o.get("U") is not None and math.isfinite(o["U"]):
@@ -239,6 +242,10 @@ def _row_text(o):
     return (f"{o['designation'][:17]:<18}{ra_s:>12}{dec_s:>12}{o['offset_ra']:9.1f}"
             f"{o['offset_dec']:9.1f}{o['separation']:9.1f}{mag}{o['rate_ra']:10.2f}"
             f"{o['rate_dec']:7.2f}{o['r']:7.3f}{o['delta']:7.3f}{o['elongation']:7.1f}  {kind}")
+
+
+def _kind_text(o):
+    return o["kind"] + (", orbit uncertain" if o.get("orbit_uncertain") else "")
 
 
 # --------------------------------------------------------------------------- shared machinery
@@ -378,7 +385,10 @@ def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="
     satellites : bool
         Also check the outer irregular satellites of Jupiter, Saturn, Uranus and Neptune
         (the MPC's Natural Satellites Ephemeris Service lists them; no regular moon is in
-        it). Default True; skipped without comment when their elements cannot be had.
+        it). Default True; skipped without comment when their elements cannot be had. A
+        satellite whose orbit rests on less than one revolution of observations carries
+        ``orbit_uncertain`` True away from them (see :func:`natsat.trusted_span`): listed,
+        never a tracklet's identification.
     obscodes : dict, optional
         An observatory table to use instead of the bundled MPC table.
     refresh : bool
@@ -419,6 +429,7 @@ def check_field(ra, dec, time, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, obscode="
             objects.append(o)
     for p in sat_preds[0]:
         o = _object_dict(sat, p, "satellite", (ra_d, dec_d))
+        o["orbit_uncertain"] = _natsat.uncertain(sat, p.row, t)
         if o["separation"] <= rad and (mag_limit is None or o["mag"] is None
                                        or o["mag"] <= mag_limit):
             objects.append(o)
@@ -537,6 +548,9 @@ def identify(observations, *, radius_arcmin=DEFAULT_RADIUS_ARCMIN, match_arcsec=
                 row_of[id(c)] = p.row
         for p in sps:
             c = _tracklet_candidate(sat, p, qy, "satellite", match_arcsec, motion_arcsec)
+            # a short-arc orbit away from its observations: listed, never the identification
+            c["orbit_uncertain"] = _natsat.uncertain(sat, p.row, float(qy.t_utc.mean()))
+            c["match"] = c["match"] and not c["orbit_uncertain"]
             if c["mean_offset"] <= radius_arcmin * 60.0:
                 cands.append(c)
         if neo is not None:

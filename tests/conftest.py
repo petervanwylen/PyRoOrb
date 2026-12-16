@@ -112,6 +112,15 @@ def _no_ambient_sbn_fallback(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_ambient_tracklet_names(monkeypatch, request):
+    """Building an ITF document looks up the database name of a tracklet the caller did not
+    name (itf.tracknames): offline, the database answers nothing."""
+    if "live" not in request.keywords:
+        from pyroorb.itf import tracknames
+        monkeypatch.setattr(tracknames, "lookup_trksubs", lambda lines, query=None: {})
+
+
+@pytest.fixture(autouse=True)
 def _no_ambient_link_scorers():
     """Link scorers (itf.linkscore) are found at run time -- the built-in mislinkage model
     needs xgboost, and a registry file or entry point can add more -- so a search test's

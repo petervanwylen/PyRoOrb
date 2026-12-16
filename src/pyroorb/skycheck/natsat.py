@@ -10,6 +10,10 @@ state at the elements' epoch plus the planet's (DE440 system barycentre), which 
 integrator then moves like any other object -- the giant planets are already perturbers, so the
 Sun's pull on the satellite orbit is modelled; the regular moons and the planet's oblateness
 are not (small this far out).
+
+An orbit fitted to less than one revolution of observations is good near those observations
+only (:func:`trusted_span`): outside that span the satellite is still listed, flagged
+``orbit_uncertain``, and never given as a tracklet's identification.
 """
 import math
 import re
@@ -46,6 +50,7 @@ def parse_line(ln):
         return None
     rest = m.group("rest")
     rms = re.search(r"\s(\d+\.\d+)\s+M-", rest)
+    span = re.search(r"\s([IJK]\d\d[1-9A-C][1-9A-V])-([IJK]\d\d[1-9A-C][1-9A-V])\s", rest)
     name = re.search(r"\s3E\S\s+(.+?)\s*$", rest)
     return {"desig": m.group("desig"), "name": name.group(1) if name else "",
             "planet": PLANET_OF[m.group("planet")], "epoch": _unpack_epoch(m.group("epoch")),
@@ -53,6 +58,8 @@ def parse_line(ln):
             "node": float(m.group("node")), "i": float(m.group("incl")),
             "e": float(m.group("e")), "q": float(m.group("q")), "H": float(m.group("H")),
             "arc_days": int(m.group("arc")), "nobs": int(m.group("nobs")),
+            "first": _unpack_epoch(span.group(1)) if span else None,
+            "last": _unpack_epoch(span.group(2)) if span else None,
             "rms": float(rms.group(1)) if rms else math.nan}
 
 
@@ -146,6 +153,33 @@ def elements(refresh=True, max_age_s=MAX_AGE_S):
         return []
 
 
+def period_days(sat):
+    """The satellite's period about its planet (days), from its elements."""
+    a = sat["q"] / (1.0 - sat["e"])
+    return 2.0 * math.pi * math.sqrt(a ** 3 / (MU_SUN * PLANETS[sat["planet"]]))
+
+
+def trusted_span(sat):
+    """``(from, until)`` (JD) within which the orbit may name a tracklet. An orbit fitted to at
+    least one revolution: always. A shorter arc: from one arc length before its first
+    observation to one after its last -- measured on seven 63-day-arc orbits against the same
+    satellites' orbits from four years of observations, the short-arc position is within 13"
+    one arc length outside the arc and up to 52" at two (the matching tolerance is 30")."""
+    if sat["e"] < 1.0 and sat["arc_days"] >= period_days(sat):
+        return -math.inf, math.inf
+    if sat.get("first") is None or sat.get("last") is None:
+        return math.inf, -math.inf                       # a short arc of unknown dates: never
+    reach = max(sat["last"] - sat["first"], 0.0)
+    return sat["first"] - reach, sat["last"] + reach
+
+
+def uncertain(cat, row, t):
+    """True when satellite ``row`` of a catalogue made by :func:`as_catalogue` is outside its
+    orbit's trusted span at time ``t`` (JD)."""
+    lo, hi = cat.trusted[row]
+    return not (lo <= t <= hi)
+
+
 def designation(sat):
     """A satellite's readable designation ('Jupiter 6', 'S/2021 J 7'), the form the MPC's
     observation records carry; its packed id when the converter does not know the form."""
@@ -178,6 +212,7 @@ def as_catalogue(sats, t0, days):
     cat.near_index = np.arange(len(rows), dtype=np.int64)
     cat.near_states = states[good]
     cat.meta = {"near_t0": float(t0), "near_days": int(days), "rows": len(rows)}
+    cat.trusted = np.array([trusted_span(sats[j]) for j in good], float)
     return cat
 
 

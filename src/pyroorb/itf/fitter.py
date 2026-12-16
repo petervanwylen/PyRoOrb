@@ -108,7 +108,7 @@ def _meta_for(obs, fmt="OBS80"):
 
 def fit_astrometry(obs80_text, obscodes, verbose=False, registry=None,
                    nongrav=False, max_sec=None, identification=False, nongrav_ref=None,
-                   perturbers=None):
+                   perturbers=None, nongrav_fixed_only=False):
     """Fit an OBS80 blob (published + candidate ITF lines mixed) with the
     PyRoOrb engine.  Never raises: engine failures come back ``ok=False``
     (the search treats that like the old "fo died").
@@ -136,7 +136,10 @@ def fit_astrometry(obs80_text, obscodes, verbose=False, registry=None,
     already established: the observations are fitted under that force held
     fixed, warm-started from its orbit (:func:`fit_object.fit_under_known_nongrav`),
     instead of a full fit that re-discovers the model.  Falls back to the full
-    fit when that path cannot seed.
+    fit when that path cannot seed -- unless ``nongrav_fixed_only``, which returns
+    ``ok=False`` instead: a caller that must never let the model float on this pile
+    (the NEOCP monitor's joint fits, where a free acceleration could bend the
+    designation onto a foreign tracklet) asks for that.
 
     ``perturbers`` (a :class:`perturbers.Field`, the 16 plus extra asteroids) fits under that
     asteroid field: the search passes the field its seed needed (:func:`seed_perturbers`), so
@@ -191,6 +194,9 @@ def fit_astrometry(obs80_text, obscodes, verbose=False, registry=None,
             fit = (fit_under_known_nongrav(obs, obscodes, nongrav_ref, desig=primary,
                                            meta=meta)
                    if nongrav and nongrav_ref is not None else None)
+            if fit is None and nongrav_fixed_only:
+                return TrialFit(ok=False, error="the held non-gravitational model "
+                                "could not seed this arc")
             if fit is None:
                 fit = fit_orbit(obs, obscodes, desig=primary, meta=meta,
                                 verbose=verbose,

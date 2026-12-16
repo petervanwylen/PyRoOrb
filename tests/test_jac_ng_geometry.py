@@ -1,13 +1,10 @@
-"""The non-gravitational sky Jacobian and the profile seed that drives it.
+"""The non-gravitational sky Jacobian.
 
 predict_radec_jac_ng does its RA/Dec geometry in one vectorized pass over every observation
 and particle. It must agree to the last bit with the per-observation geometry kernel
 (forward_model._radec_from_helio) applied to the same integration, because the discovery's
 model comparison is decided on chi2 differences of a few units and must not move when the
 geometry is restructured.
-
-_profile_seed_axis memoizes its A = 0 grid point across axes (zero_cache); the cached
-profile must return exactly what the uncached one does, while running one fewer state fit.
 """
 import numpy as np
 import pytest
@@ -66,47 +63,6 @@ def test_vectorized_geometry_matches_the_per_observation_kernel(free, A):
             assert jac[i, 1, 6 + j] == (dec[7 + j] - dec[0]) / hA[j]
 
 
-@pytest.mark.slow
-def test_profile_zero_point_cache_is_exact_and_saves_a_fit():
-    fa = _assist()
-    import pyroorb.fit_object as fo
-    import pyroorb.nongrav as ng
-
-    tt, rs = _arc(n=60)
-    # Synthetic astrometry from a small transverse drift, so the profile has a valley to find.
-    truth, _ = fa.predict_radec_jac_ng(T0, STATE, [0.0, -2e-13, 0.0], [], ng.INVSQ_GR, tt, rs)
-    rng = np.random.default_rng(7)
-    ra = truth[:, 0] + rng.normal(0, 0.2 / 3600, len(tt))
-    dec = truth[:, 1] + rng.normal(0, 0.2 / 3600, len(tt))
-    cosd = np.cos(np.radians(dec))
-    sig = np.full(len(tt), 0.2)
-    p0 = np.concatenate([STATE, [0.0]])
-    args = (fa, T0, p0, 1e-14, ng.INVSQ_GR, tt, rs, ra, dec, cosd, sig, sig, len(tt))
-    grids = {0: fo.A1_PROFILE_AMR_GRID * ng.SRP1AU, 1: fo.A2_PROFILE_GRID}
-
-    calls = [0]
-    real = fa.predict_radec_jac_ng
-    class Counting:
-        def predict_radec_jac_ng(self, *a, **kw):
-            calls[0] += 1
-            return real(*a, **kw)
-    counting = Counting()
-
-    def run(axis, cache):
-        before = calls[0]
-        out = fo._profile_seed_axis(counting, *args[1:], axis=axis, grid_phys=grids[axis],
-                                    slot=0, continue_from_zero=True, early_stop=True,
-                                    zero_cache=cache)
-        return out, calls[0] - before
-
-    plain = [run(axis, None) for axis in (0, 1)]
-    cache = {}
-    cached = [run(axis, cache) for axis in (0, 1)]
-    for (p_plain, _), (p_cached, _) in zip(plain, cached):
-        assert np.array_equal(p_plain, p_cached)
-    assert cached[0][1] == plain[0][1]                       # first axis fills the cache
-    assert cached[1][1] < plain[1][1]                        # second axis reuses the A = 0 fit
-
 
 @pytest.mark.slow
 def test_null_profile_stops_after_one_step_each_side():
@@ -135,8 +91,7 @@ def test_null_profile_stops_after_one_step_each_side():
     fo_mp.setattr(fo, "_make_ng_residual", counting)
     try:
         out = fo._profile_seed_axis(fa, T0, p0, 1e-14, ng.INVSQ_GR, tt, rs, ra, dec, cosd, sig, sig,
-                                    len(tt), axis=1, grid_phys=fo.A2_PROFILE_GRID, slot=0,
-                                    continue_from_zero=True, early_stop=True)
+                                    len(tt), axis=1, grid_phys=fo.A2_PROFILE_GRID, slot=0)
     finally:
         fo_mp.undo()
     a2 = [g[1] for g in grid_points]

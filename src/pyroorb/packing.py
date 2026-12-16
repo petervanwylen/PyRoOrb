@@ -235,6 +235,15 @@ def _roman(s):
     return n if n and not rest and back == s.upper() else None
 
 
+def satellite_planet(desig):
+    """The planet (lower case) a natural-satellite designation names, in any form ('S/2004 S 7',
+    'Saturn 9', 'SK04S070', 'S009S'), else None."""
+    p = pack_any(desig) or ""
+    m = (re.fullmatch(r"S[IJK]\d\d([JSUN])[0-9A-Za-z]\d0", p)
+         or re.fullmatch(r"([JSUN])\d{3}S", p))
+    return SATELLITE_PLANETS[m.group(1)].lower() if m else None
+
+
 def looks_packed(s):
     """True when ``s`` has the SHAPE of a packed asteroid designation, so handing it
     to :func:`unpack` is safe.  A shape test, NOT a validity test (``unpack`` still

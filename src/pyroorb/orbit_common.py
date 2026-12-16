@@ -130,7 +130,7 @@ def same_detection(jd_a, ra_a, dec_a, jd_b, ra_b, dec_b,
 # (arc_extend._ident_far_bridge_skip, fit_object's ident-doomed-degenerate skip and
 # _ident_doomed_degenerate). One constant + one predicate so the four enforcement
 # points can't drift; each site documents its OWN q source (they legitimately differ).
-IDENT_FAR_MIN_Q = 1.3   # Perihelion cut (au) below which an ident hypothesis keeps FULL diligence.
+IDENT_FAR_MIN_Q = 1.65  # Perihelion cut (au) below which an ident hypothesis keeps FULL diligence.
                         # In an EXPLICIT ident-check hypothesis (n_requested>1 / ev.ident_mode, an
                         # UNCONFIRMED cross-designation link the engine is under no obligation to
                         # force), an anchor with q >= this is a main-belt / outer body: a GENUINE such
@@ -140,6 +140,9 @@ IDENT_FAR_MIN_Q = 1.3   # Perihelion cut (au) below which an ident hypothesis ke
                         # the expensive Tier-2 multi-revolution bridge (period sweep / a-secant / phase
                         # / LOV) only ever grinds on a NON-match. Re-run from each recovery re-anchor,
                         # that grind is exactly what pushes a doomed pair to the 120 s pair_timeout.
+                        # (1.3 until the owner raised it, 2026-12-11: 2017 RD2, q 1.595, an 8-day
+                        # arc, = NEOCP CF6ZH72 nine years on, sits 55 deg off its solo orbit and links
+                        # 26/26 at 0.20" only through Tier-2 -- a Mars-crosser counts as low-q.)
                         # Below this q we are in the NEO / Mars-crosser regime where multi-revolution
                         # linkage genuinely arises (Earth-resonant returns, short arcs many revs apart:
                         # 2024 LW, 2003 LW2), so every short-circuit stays DISARMED -- there we DO bend

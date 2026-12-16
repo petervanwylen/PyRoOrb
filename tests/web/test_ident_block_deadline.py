@@ -15,7 +15,7 @@ def test_a_deadline_inside_the_ident_check_drops_only_the_block(monkeypatch):
     def out_of_time(fit):
         raise deadline.DeadlineExceeded("this fit", 180.0, 181.0)
 
-    monkeypatch.setattr(engine_api, "_itf_live_linkage", lambda s: (None, "unused"))
+    monkeypatch.setattr(engine_api, "_itf_live_linkage", lambda s: (None, "unused", []))
     monkeypatch.setattr(ident_check, "linkage_verdict", out_of_time)
     block = engine_api._ident_linkage_block({"fit": _Fit()})
     assert block["found"] is False and block["submittable"] is False
@@ -27,7 +27,7 @@ def test_a_cancel_is_not_absorbed(monkeypatch):
     def cancelled(fit):
         raise deadline.Cancelled("this fit")
 
-    monkeypatch.setattr(engine_api, "_itf_live_linkage", lambda s: (None, "unused"))
+    monkeypatch.setattr(engine_api, "_itf_live_linkage", lambda s: (None, "unused", []))
     monkeypatch.setattr(ident_check, "linkage_verdict", cancelled)
     try:
         engine_api._ident_linkage_block({"fit": _Fit()})

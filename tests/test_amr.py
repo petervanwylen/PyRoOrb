@@ -40,7 +40,7 @@ def test_amr_only_for_the_one_parameter_srp_model():
     # models, whose radial coefficient is no longer the whole photon push, and not for
     # out-gassing comets (a different g(r) entirely).
     assert ng.amr_m2_per_kg("srp", {"A1": 1e-9}) is not None
-    for model in ("srp2", "srp3", "comet1", "comet2", "comet3", "none", None):
+    for model in ("srp2", "srp3", "comet_a2", "comet2", "comet3", "none", None):
         assert ng.amr_m2_per_kg(model, {"A1": 1e-9, "A2": 1e-14}) is None
     # ...and never without an A1 to convert.
     assert ng.amr_m2_per_kg("srp", {}) is None

@@ -98,7 +98,10 @@ satellites of Jupiter, Saturn, Uranus and Neptune that the MPC's Natural Satelli
 Service lists (about 390), reported under the designation the MPC's observation records carry
 (``Jupiter 6``, ``S/2021 J 7``) with kind ``satellite``. The regular moons -- the Galilean
 moons, Titan, Triton and the other inner moons -- and the moons of Mars and Pluto are not in
-that list and are never reported. When the elements cannot be had (no network and no earlier
+that list and are never reported. A satellite whose orbit rests on less than one revolution
+of observations is reliable only near them: farther than one arc length from its observed arc
+it is still listed, with ``orbit_uncertain`` set, and is never given as a tracklet's
+identification. When the elements cannot be had (no network and no earlier
 copy) a check runs without them; ``catalogue["satellites"]`` of a field check is how many were
 checked.
 
@@ -202,7 +205,10 @@ Provisional: non-gravitational forces
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``fit.nongrav_model`` and ``fit.nongrav_params`` (see :class:`FittedOrbit`) name the model
-and its coefficients. The honest uncertainty of a coefficient is its profile-likelihood
+and its coefficients. The model is discovered from the observations, except for the few
+objects ``pyroorb.fixedmodels.FIXED_MODELS`` lists with one fixed in advance (2016 GW221) or with
+gravity only ((433) Eros);
+``fit.nongrav_discovery["fixed"]`` then gives the reason. The honest uncertainty of a coefficient is its profile-likelihood
 interval, which can be asymmetric or open:
 
 .. automethod:: FittedOrbit.rational_nongrav_intervals

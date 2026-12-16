@@ -40,6 +40,7 @@ import numpy as np
 from astropy.time import Time
 
 from pyroorb.forward_model import C_AU_DAY, MU_SUN
+from pyroorb.force_assist import state_steps
 from pyroorb.obs_sources import A_EARTH_AU
 from pyroorb.obs80 import geodetic_to_itrs_au
 
@@ -502,7 +503,7 @@ def refine_radar(fit, radar, obscodes, verbose=False):
     mask = np.asarray(fit._mask, bool)
     n_r = len(radar)
 
-    h = 1.49e-8 * np.maximum(1.0, np.abs(state0))
+    h = state_steps(state0, ctx["epoch_tdb"], np.r_[ev.times_tdb[mask], rctx["t_tdb"]])
 
     def _sweep(state):
         pset = [np.asarray(state, float)]
@@ -660,7 +661,7 @@ def _refine_radar_nongrav(fit, radar, obscodes, verbose=False):
     spec = ngm.model(model)
     free_idx = ngm.free_indices(model)
     k = len(free_idx)
-    scale, gr = spec["scale"], spec["gr"]
+    scale, gr = ngm.scales(model), spec["gr"]
     t0 = ctx["epoch_tdb"]
     mask = np.asarray(fit._mask, bool)
     idx = np.flatnonzero(mask)
@@ -673,14 +674,14 @@ def _refine_radar_nongrav(fit, radar, obscodes, verbose=False):
     obs_resid, obs_jac, _ = _fo._make_ng_residual(
         backend, t0, tt, Rs, ra, dec, cosd, sra, sdec, gr, hA_phys,
         a_of_p=lambda p: ngm.full_A(model, p[6:]),
-        free_cols=free_idx, col_scale=np.full(k, scale), m=m)
+        free_cols=free_idx, col_scale=scale, m=m)
 
     rctx = radar_context(radar, obscodes)
     n_r = len(radar)
     p0 = np.asarray(fit._state, float)
     if p0.shape[0] != 6 + k:                     # arity guard (the 6+k-vs-6 hazard class)
         p0 = _fo._lift_nongrav_state(fit, model)
-    h6 = 1.49e-8 * np.maximum(1.0, np.abs(p0[:6]))
+    h6 = state_steps(p0, t0, np.r_[tt, rctx["t_tdb"]])
     hA_s = np.full(k, 1e-3)                      # forward step in the SCALED A the solver carries
 
     def _sweep(p):
@@ -695,7 +696,7 @@ def _refine_radar_nongrav(fit, radar, obscodes, verbose=False):
         As = np.tile(A_phys, (7 + k, 1))
         for j, ax in enumerate(free_idx):
             pset.append(pset[0].copy())
-            As[7 + j, ax] += hA_s[j] * scale     # scaled step, physical perturbation
+            As[7 + j, ax] += hA_s[j] * scale[j]     # scaled step, physical perturbation
         states = backend.helio_states_multi(t0, pset, rctx["t_tdb"], nongrav=(As, gr))
         return radar_residuals(states, rctx)
 

@@ -127,6 +127,19 @@
         <span id="satToggle" class="sattoggle" hidden></span>
       </div>
       <div class="bd">
+        <label id="centerCtl" class="centerctl" hidden
+               title="What the object orbits. Automatic: a satellite's designation, or its position, decides. Choosing a planet searches for an orbit about it and, on an arc too short to tell, holds the object there. Fits the observations again with fresh outlier rejection, so your on/off changes are dropped.">
+          orbit about
+          <select id="centerSelect">
+            <option value="auto">automatic</option>
+            <option value="sun">the Sun</option>
+            <option value="jupiter">Jupiter</option>
+            <option value="saturn">Saturn</option>
+            <option value="uranus">Uranus</option>
+            <option value="neptune">Neptune</option>
+          </select>
+        </label>
+        <div id="centerNote" class="centernote" hidden></div>
         <div id="constraintBanner" class="constraint-warn" hidden></div>
         <table class="kv"><tbody id="elemBody"></tbody></table>
       </div>
@@ -217,12 +230,12 @@
   <!-- right: 3D orbit + O-C plot -->
   <div class="col">
     <div class="panel" id="viz3d">
-      <div class="hd"><span>Heliocentric orbit (3D — drag to rotate, scroll to zoom)</span>
+      <div class="hd"><span id="orbitTitle">Heliocentric orbit (3D — drag to rotate, scroll to zoom)</span>
         <button id="fsBtn" class="iconbtn" title="Fullscreen">⛶</button></div>
       <div class="bd">
         <canvas id="orbitCanvas"></canvas>
         <div class="legend" id="legend"></div>
-        <div class="vizhint">ecliptic J2000 · ☉ at origin</div>
+        <div class="vizhint" id="orbitHint">ecliptic J2000 · ☉ at origin</div>
         <div class="timebar" id="timebar">
           <button id="tEpoch" title="Snap to the osculating-elements epoch">Fit epoch</button>
           <button id="tNow" title="Snap to today">Now</button>
@@ -491,6 +504,7 @@ picked in the ITF search options.">
 <script src="/static/dedupnote.js"></script>
 <script src="/static/unboundnote.js"></script>
 <script src="/static/dof.js"></script>
+<script src="/static/centerpick.js"></script>
 <script src="/static/ngcopy.js"></script>
 <script src="/static/randomobj.js"></script>
 <script src="/static/toolsmenu.js"></script>
@@ -500,5 +514,7 @@ picked in the ITF search options.">
 <!-- web add-ons: scripts -->
 <script src="/static/d2tracklets.js"></script>
 <script src="/static/orbitfan.js"></script>
+<script src="/static/satview.js"></script>
+<script src="/static/ocscale.js"></script>
 </body>
 </html>
