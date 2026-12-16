@@ -7,10 +7,14 @@ lines needs the database names beside them.
 
 :func:`name_tracklets` is the one place they are found: the names the caller already has, then the
 ADES trkSub an observation of the fit carries, then the database, by station, time and position.
-A tracklet none of them names keeps its printed name and its link is MARKED (:data:`MARK`,
-``linkage.build_linkage``); ``linkage.submit_linkage`` refuses a marked link, so no automatic
-sender can transmit one.  Only a person who has read the caution clears the mark
+A tracklet none of them names keeps its printed name, and its link says so (:class:`Link`,
+``linkage.build_linkage``); ``linkage.submit_linkage`` refuses such a link, so no automatic
+sender can transmit one.  Only a person who has read the caution accepts the printed name
 (:func:`accept_printed_names`).
+
+The names are an attribute of the link in memory, never a key of it: the identification JSON, as
+printed, saved or sent, holds the MPC's own fields only.  Whoever saves a document to send it
+later saves :func:`unnamed` beside it and puts it back with :func:`restore`.
 """
 import copy
 import threading
@@ -19,8 +23,29 @@ from datetime import datetime, timedelta
 
 from .obs80_fields import is_companion, obs_unique_id
 
-#: the key a link carries while it names tracklets by their printed name; never sent
-MARK = "unnamed_tracklets"
+
+class Link(dict):
+    """One link body of an identification document.  ``unnamed``: the tracklets it names by
+    their printed name, which no JSON of it shows.  ``copy`` and ``pickle`` keep it."""
+    unnamed = ()
+
+
+def as_link(link, names=None):
+    """A copy of ``link`` as a :class:`Link` resting on the printed ``names`` (default: those
+    ``link`` already carries)."""
+    out = Link(link)
+    out.unnamed = tuple(getattr(link, "unnamed", ()) if names is None else names)
+    return out
+
+
+def restore(doc, names):
+    """``doc``, read back from JSON, with the printed ``names`` saved beside it put back on the
+    links that use them.  Returns ``doc``."""
+    for key, link in ((doc or {}).get("links") or {}).items():
+        used = {t[0] for t in link.get("trksubs") or ()}
+        doc["links"][key] = as_link(link, [n for n in names or () if n in used])
+    return doc
+
 
 #: how far a database row may sit from the line it printed: OBS80 times round to 1e-5 d (0.9 s)
 #: and positions to 0.1 s of RA (1.5")
@@ -181,15 +206,16 @@ def name_tracklets(astrometry, trksubs=None, known=(), fit=None, lookup=None):
 
 
 def unnamed(doc):
-    """The printed names a document's marked links rest on, [] when every name is known."""
+    """The printed names a document's links rest on, [] when every name is known."""
     return sorted({n for link in (doc or {}).get("links", {}).values()
-                   for n in link.get(MARK) or ()})
+                   for n in getattr(link, "unnamed", ())})
 
 
 def accept_printed_names(doc):
-    """A copy of ``doc`` with its marks cleared: a person has read :func:`caution` and sends it
-    with the printed names."""
+    """A copy of ``doc`` that may be sent with the printed names: a person has read
+    :func:`caution`."""
     out = copy.deepcopy(doc)
     for link in (out or {}).get("links", {}).values():
-        link.pop(MARK, None)
+        if getattr(link, "unnamed", ()):
+            link.unnamed = ()
     return out

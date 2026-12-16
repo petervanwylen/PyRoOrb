@@ -592,7 +592,7 @@ def submission_document(header, links):
     if p:
         raise AnonymousDocument(f"refusing to build an identification document: {p}")
     return {"header": dict(header),
-            "links": {f"link_{i}": dict(link) for i, link in enumerate(links)}}
+            "links": {f"link_{i}": tracknames.as_link(link) for i, link in enumerate(links)}}
 
 
 def link_draft(links):
@@ -600,7 +600,7 @@ def link_draft(links):
     NO header -- not a document, never sent as one.  The web server (which has no
     identity of its own) and a search run without ITF_SUBMIT_NAME produce these;
     whoever submits wraps them with :func:`signed_document`."""
-    return {"links": {f"link_{i}": dict(link) for i, link in enumerate(links)}}
+    return {"links": {f"link_{i}": tracknames.as_link(link) for i, link in enumerate(links)}}
 
 
 def ordered_links(doc):
@@ -638,9 +638,10 @@ def build_linkage(combined_astrometry, cfg, primary_desigs=(), itf_obs_out="",
     (:func:`orbit_section`).  ``trksubs``: the database trksub of each ITF line
     (:func:`db_trksubs`), which names its tracklet in place of columns 6-12; a tracklet it
     leaves out is looked up (:func:`tracknames.name_tracklets`; ``lookup`` replaces the
-    database, for tests).  One that cannot be named marks the link (``tracknames.MARK``):
-    the caller shows ``tracknames.caution``, and :func:`submit_linkage` refuses the document
-    until a person accepts the printed name (``tracknames.accept_printed_names``).
+    database, for tests).  One that cannot be named is recorded on the link, beside its JSON
+    (``tracknames.unnamed``): the caller shows ``tracknames.caution``, and
+    :func:`submit_linkage` refuses the document until a person accepts the printed name
+    (``tracknames.accept_printed_names``).
     Returns ``(linkage_dict, None)`` on success.
     """
     trksubs, unnamed = tracknames.name_tracklets(combined_astrometry, trksubs,
@@ -686,9 +687,7 @@ def build_linkage(combined_astrometry, cfg, primary_desigs=(), itf_obs_out="",
         link["designations"] = designations
     if triples:
         link["trksubs"] = triples
-    unnamed = [n for n in unnamed if n in {t[0] for t in triples}]
-    if unnamed:
-        link[tracknames.MARK] = unnamed
+    link = tracknames.as_link(link, [n for n in unnamed if n in {t[0] for t in triples}])
     if neocp:
         link["identification_type"] = "neocp"
     if fit is not None:

@@ -44,12 +44,25 @@ HOLD_RATIO = 0.3          # the prior is dropped once sigma(data)/sigma(prior) i
 
 def anchors(times):
     """Up to ANCHORS disjoint starting windows ``(t0, indices)``, best first: at most WINDOW_DAYS
-    long, the most nights (then the longest) first; t0 is the window's middle."""
+    long, the most nights (then the longest) first; t0 is the window's middle.
+
+    A window gives the search a position AND a motion across the line of sight (``_starts`` scans
+    the other two numbers of the state), so it holds observations at two times or more. A lone
+    observation starts nothing; ``search`` takes it in when its widening span reaches it. With no
+    two times within WINDOW_DAYS the closest two in the record are the window."""
     t = np.asarray(times, float)
     keyed = []
     for a in np.unique(t):
         idx = np.flatnonzero((t >= a) & (t <= a + WINDOW_DAYS))
+        if t[idx].max() == a:
+            continue
         keyed.append(((len(np.unique(np.round(t[idx]))), float(t[idx].max() - a), len(idx)), idx))
+    if not keyed:
+        u = np.unique(t)
+        if len(u) < 2:
+            raise ValueError("an orbit about a planet needs observations at two times or more")
+        k = int(np.argmin(np.diff(u)))
+        keyed = [(0, np.flatnonzero((t == u[k]) | (t == u[k + 1])))]
     keyed.sort(key=lambda x: x[0], reverse=True)
     out, used = [], np.zeros(len(t), bool)
     for _, idx in keyed:

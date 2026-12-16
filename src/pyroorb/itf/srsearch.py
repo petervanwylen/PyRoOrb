@@ -1094,8 +1094,10 @@ GUARD_MISS_SIGMAS = 2.0
 GUARD_MISS_FLOOR_ARCSEC = 1.5
 #: one station's observations closer than this (days) are one tracklet (:func:`guard_units`)
 GUARD_NIGHT_GAP_DAYS = 0.5
-#: the longest own arc (observations) :func:`set_aside_own` tries one removal at a time
+#: the longest own arc (observations) :func:`set_aside_own` is asked of, and how many removals
+#: it refits: the ones the joint fit itself says gain most (:func:`_removal_gains`)
 SET_ASIDE_MAX_OWN = 40
+SET_ASIDE_REFITS = 3
 #: digest2 NEO score (no-id) a linked tracklet needs when its leave-out prediction is too
 #: loose to judge (:func:`chimera_guard`, ``scored``)
 GUARD_MIN_NEO_SCORE = 15.0
@@ -1312,26 +1314,59 @@ def not_run(warning):
     return str(warning).startswith(CHECK_NOT_RUN)
 
 
+def _removal_gains(fit):
+    """``{OBS80 line: gain}`` -- what each observation's removal takes off the fit's summed
+    squared sigmas once the orbit has been corrected for it, to first order and without a fit:
+    r' (1 - H)^-1 r, H the observation's block of the hat matrix.  An observation the fit
+    rejected gains infinitely: no refit that keeps it keeps every observation."""
+    r = np.asarray(fit._res.fun, float).reshape(-1, 2)
+    J = np.asarray(fit._res.jac, float)
+    U, s, _vt = np.linalg.svd(J / np.maximum(np.linalg.norm(J, axis=0), 1e-300),
+                              full_matrices=False)
+    U = U[:, s > 1e-12 * s[0]].reshape(len(r), 2, -1)
+    out, k = {}, 0
+    for o, kept in zip(fit._obs, fit.is_included()):
+        gain = math.inf
+        if kept:
+            left = np.eye(2) - U[k] @ U[k].T
+            gain = float(r[k] @ np.linalg.lstsq(left, r[k], rcond=1e-9)[0])
+            k += 1
+        out[o.get("obs80_line")] = gain
+    return out
+
+
 def set_aside_own(combined, own_lines, obscodes, max_sec=20.0):
     """``combined`` without the ONE observation of ``own_lines`` (the object's own arc, never
     a linked tracklet) whose removal lowers the joint fit's normalized rms most, or None when
     no removal qualifies.  A removal qualifies when the linkage keeps its night count and the
     fit of the rest keeps every observation.  A satellite observation leaves with its second
-    line."""
+    line.
+
+    One joint fit ranks the removals (:func:`_removal_gains`) and the ``SET_ASIDE_REFITS`` best
+    are refitted, so the cost does not grow with the arc: four fits of at most ``max_sec``,
+    where a refit per observation was up to 40."""
     from .fitter import fit_astrometry
     lines = _guard_lines(combined)
     own = set(_guard_lines("\n".join(own_lines) if not isinstance(own_lines, str) else own_lines))
     if not own or len(own) > SET_ASIDE_MAX_OWN:
         return None
     nights = linkage_shape(combined)[0]
-    best = None
+    rests = []
     for k, ln in enumerate(lines):
         if ln not in own or _is_position_record(ln):
             continue
         end = k + 2 if k + 1 < len(lines) and _is_position_record(lines[k + 1]) else k + 1
         rest = "\n".join(lines[:k] + lines[end:]) + "\n"
-        if linkage_shape(rest)[0] != nights:
-            continue
+        if linkage_shape(rest)[0] == nights:
+            rests.append((ln, rest))
+    if len(rests) > SET_ASIDE_REFITS:
+        joint = fit_astrometry(combined, obscodes, max_sec=max_sec)
+        if not joint.ok or joint.fit is None:
+            return None
+        gains = _removal_gains(joint.fit)
+        rests.sort(key=lambda x: -gains.get(x[0], 0.0))
+    best = None
+    for _ln, rest in rests[:SET_ASIDE_REFITS]:
         tr = fit_astrometry(rest, obscodes, max_sec=max_sec)
         if not tr.ok or tr.fit is None or tr.used < tr.count:
             continue

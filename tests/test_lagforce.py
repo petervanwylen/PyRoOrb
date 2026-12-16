@@ -124,3 +124,17 @@ def test_the_offset_is_never_chosen_automatically():
     assert not [l for l in code if "comet_dt" in l]
     assert all(m.model != "comet_dt" for m in fixedmodels.FIXED_MODELS)
     assert "comet_dt" in pyroorb._FORCED_NONGRAV
+
+
+@pytest.mark.skipif(not lagforce.COMPILED, reason="numba not installed")
+def test_no_writable_cache_folder_still_compiles(monkeypatch):
+    """numba refuses cache=True when no folder takes its files (a read-only install without a
+    writable home); the force is then compiled without one."""
+    def refuses(*args, cache=False, **_k):
+        if cache:
+            def wrap(_f):
+                raise RuntimeError("cannot cache function: no locator available")
+            return wrap
+        return ("compiled", args[0])
+    monkeypatch.setattr(lagforce, "_njit", refuses)
+    assert lagforce.njit(len) == ("compiled", len)

@@ -10,7 +10,7 @@ from astropy.time import Time
 
 import pyroorb.fit_object as fo
 import pyroorb.planetocentric as pc
-from pyroorb import constraint, egress, packing
+from pyroorb import constraint, egress, packing, satfit
 from pyroorb.obs_sources import load_obscodes, observer_positions_batch
 from pyroorb.skycheck import natsat
 from pyroorb.web import engine_api, exporters, heldobs, satview
@@ -79,6 +79,30 @@ def test_a_long_arc_measures_the_orbit(nights):
     want = pc.planetocentric_elements(truth, fit.epoch_tdb, "saturn")
     assert abs(el["a"] / want["a"] - 1) < 0.02 and abs(el["e"] - want["e"]) < 0.02
     assert abs(el["i"] - want["i"]) < 0.5
+
+
+def test_a_starting_window_measures_a_motion():
+    """A lone observation starts no search; alone with another far off, the two do."""
+    t = np.array([0.0, 0.04, 1.0, 1.04, 200.0])
+    assert [list(i) for _t0, i in satfit.anchors(t)] == [[0, 1, 2, 3]]
+    assert [list(i) for _t0, i in satfit.anchors([0.0, 300.0, 350.0])] == [[1, 2]]
+    with pytest.raises(ValueError, match="two times"):
+        satfit.anchors([5.0, 5.0])
+
+
+@needs_de440
+def test_a_lone_observation_far_off_does_not_cost_the_fit():
+    """The run with the most nights is bad (30" of scatter), so the other windows are tried: the
+    good run's orbit is the answer."""
+    obs, codes = _observe((0, 1, 2, 3, 5, 100, 101, 110, 125, 200))
+    obs = obs[:-2]                                        # one observation on night 200
+    for k, o in enumerate(obs[:15]):
+        o["dec_deg"] += (1 if k % 2 else -1) * 30 / 3600
+    fit = fo.fit_orbit(obs, codes, desig="X1", center="saturn")
+    el = _elements(fit)
+    assert fit.center == "saturn" and el["bound"] and el["planetocentric_range_au"] < 0.2
+    assert fit.is_included()[:27].tolist() == [False] * 15 + [True] * 12
+    assert fit.rms_residual() < 0.3
 
 
 @needs_de440

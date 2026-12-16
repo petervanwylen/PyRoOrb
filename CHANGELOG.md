@@ -43,6 +43,15 @@ change the Python API. 0.9.1 is the first release on PyPI.
   integrator's own Pluto throws (34' off after half a year: a field on Pluto did not list
   it). Its position is now read from DE440.
 
+- The identification JSON never carries a field of PyRoOrb's own: a tracklet whose database name was
+  not found is reported beside it (the caution, and the batch CSV's `unnamed_tracklets` column).
+- Fixed: an orbit about a planet failed ("number of residuals is less than the number of
+  variables") when one observation stood alone, more than 40 days from the others, and the first
+  run of observations fitted badly.
+- Fixed: `comet_dt` failed where numba has no writable folder for its cache.
+- The second opinion on a single-tracklet find's chimera warning takes at most four fits (it took one
+  per observation of the object, up to 40).
+
 ## 0.9.4 - 2026-12-04
 
 - The orbit uncertainty PyRoOrb reports (covariance, element sigmas, the +/- of a

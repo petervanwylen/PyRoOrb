@@ -128,8 +128,9 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
 - **Fits ADES, administers OBS80** (`itf/obsreg.py` `AdesRegistry`; full band matters).
   The document names a tracklet by the DB `trksub` column, not cols 6-12 (`itf/tracknames.py`,
   `name_tracklets`, run by `build_linkage` itself: the caller's map, the fit's ADES trkSub, then
-  the database). One nothing can name marks its link (`tracknames.MARK`): `submit_linkage`
-  refuses it, and only a person who saw the caution clears the mark (`accept_printed_names`).
+  the database). One nothing can name is recorded beside the JSON, never in it
+  (`tracknames.Link.unnamed`; `restore` for a document read back from a file): `submit_linkage`
+  refuses it, and only a person who saw the caution accepts it (`accept_printed_names`).
   A NEOCP line keeps its NEOCP id (its trkSub is the submitter's own label).
 - **Memory**: `sweep_min_free_mb` 1000 scaled by `memory.sweep_floor_mb`; concurrent
   searches derived in `web/capacity.py` (`PYROORB_ITF_MAX_RUNNING`); slots released by

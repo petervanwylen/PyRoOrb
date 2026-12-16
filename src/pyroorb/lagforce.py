@@ -30,13 +30,22 @@ import rebound
 GM_SUN = 2.959122082841195e-4          # au^3/day^2
 
 try:
-    from numba import njit
+    from numba import njit as _njit
     COMPILED = True
+
+    def njit(f):
+        """numba's njit, its machine code kept on disk where a folder can be written: numba
+        raises when neither the package's nor the user's cache folder is writable, and then
+        each process compiles for itself."""
+        try:
+            return _njit(cache=True)(f)
+        except RuntimeError:
+            return _njit(f)
 except Exception:                                        # optional: see the module docstring
     COMPILED = False
 
-    def njit(*args, **kwargs):
-        return args[0] if args and callable(args[0]) else (lambda f: f)
+    def njit(f):
+        return f
 
 # Byte offsets in REBOUND's and ASSIST's C structs, read from their own ctypes declarations.
 _SIM, _EXTRAS = rebound.Simulation, assist.Extras
@@ -59,7 +68,7 @@ _assist_ephem = ctypes.CFUNCTYPE(
     *[ctypes.c_ssize_t] * 10)(_address(assist.clibassist.assist_all_ephem))
 
 
-@njit(cache=True)
+@njit
 def _stumpff(psi):
     if psi > 1e-6:
         s = math.sqrt(psi)
@@ -70,7 +79,7 @@ def _stumpff(psi):
     return 0.5 - psi / 24.0 + psi * psi / 720.0, 1.0 / 6.0 - psi / 120.0 + psi * psi / 5040.0
 
 
-@njit(cache=True)
+@njit
 def distance_after(x, y, z, vx, vy, vz, dt):
     """Heliocentric distance `dt` days later on the two-body orbit of a heliocentric state."""
     r0 = math.sqrt(x * x + y * y + z * z)
@@ -98,7 +107,7 @@ def distance_after(x, y, z, vx, vy, vz, dt):
             + (1.0 - alpha * r0) * chi * chi * c2)
 
 
-@njit(cache=True)
+@njit
 def _accelerate(P, Q, N, sun):
     """Add the force to the accelerations of the N particles in `P` (N x _STRIDE: x y z vx vy vz
     ax ay az ...). `Q` is what `attach` packed; `sun` is ASSIST's (GM, x, y, z, vx, vy, vz, ...)."""

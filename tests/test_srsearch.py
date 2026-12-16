@@ -668,14 +668,18 @@ def test_a_scorer_objection_is_asked_again_without_one_own_observation(monkeypat
         return SimpleNamespace(ok=True, used=len(lines), count=len(lines),
                                fit=SimpleNamespace(rms_normalized=lambda: rms))
     monkeypatch.setattr(fitter, "fit_astrometry", fit)
+    monkeypatch.setattr(sr, "_removal_gains", lambda fit: {seed[0]: 1.0, bad: 5.0, seed[2]: 2.0,
+                                                           itf[0]: 99.0})
     _measuring(monkeypatch, lambda u, c, o: {"smaj": 0.5, "miss": 0.4, "n_min": 3})
     linkscore.set_for_tests([lambda t, o: "the model objects" if bad in t else None])
     try:
         text = "\n".join(seed + lone + itf) + "\n"
         reduced = sr.set_aside_own(text, seed + lone, {})
         assert bad not in reduced.splitlines() and len(reduced.splitlines()) == 9
-        # only own observations were tried, and never the one that is a night by itself
-        assert len(fitted) == 6 and all(set(itf) <= set(f) and lone[0] in f for f in fitted)
+        # the joint fit, then the removals it ranks highest: own observations only, and never
+        # the one that is a night by itself
+        assert len(fitted) == 1 + sr.SET_ASIDE_REFITS and bad not in fitted[1]
+        assert all(set(itf) <= set(f) and lone[0] in f for f in fitted)
         assert sr.chimera_warnings_short_seed("\n".join(seed + lone), "\n".join(itf), {}) == []
         # without the own arc named, the objection stands
         assert sr.chimera_warnings(text, text, {}) == [sr.CHIMERA_WARNING + "the model objects"]
@@ -685,6 +689,27 @@ def test_a_scorer_objection_is_asked_again_without_one_own_observation(monkeypat
             sr.CHIMERA_WARNING + "the model objects"]
     finally:
         linkscore.set_for_tests(())
+
+
+def test_the_gain_of_a_removal_is_what_a_refit_without_it_finds():
+    from types import SimpleNamespace
+    rng = np.random.default_rng(3)
+    J, y = rng.normal(size=(18, 6)) * 10.0 ** np.arange(6), rng.normal(size=18)
+
+    def chi2(keep):
+        return float(np.sum((J[keep] @ np.linalg.lstsq(J[keep], y[keep], rcond=None)[0]
+                             - y[keep]) ** 2))
+    whole = np.ones(18, bool)
+    r = J @ np.linalg.lstsq(J, y, rcond=None)[0] - y
+    kept = np.array([True] * 4 + [False] + [True] * 5)           # observation 4 was rejected
+    fit = SimpleNamespace(_res=SimpleNamespace(fun=r, jac=J), is_included=lambda: kept,
+                          _obs=[{"obs80_line": str(i)} for i in range(10)])
+    gains = sr._removal_gains(fit)
+    assert gains.pop("4") == math.inf
+    for k, gain in enumerate(gains.values()):
+        rest = whole.copy()
+        rest[2 * k:2 * k + 2] = False
+        assert gain == pytest.approx(chi2(whole) - chi2(rest), rel=1e-6)
 
 
 def test_chimera_rule_four_nights_never_asks_the_guard():

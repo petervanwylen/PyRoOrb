@@ -1,12 +1,16 @@
 """A submitted tracklet carries its database name, or the document says it does not and no
 automatic sender takes it (itf.tracknames)."""
+import copy
+import json
+import pickle
 from types import SimpleNamespace
 
 import pytest
 
 from pyroorb.itf import tracknames as T
 from pyroorb.itf.config import ItfConfig
-from pyroorb.itf.linkage import build_linkage, collect_ids, submit_linkage
+from pyroorb.itf.linkage import (build_linkage, collect_ids, link_draft, ordered_links,
+                                 signed_document, submit_linkage)
 from pyroorb.itf.obs80_fields import obs_unique_id
 
 
@@ -19,6 +23,7 @@ def _line(ident, date, stn="F51", ra="10 00 00.00", ref="     ", note="C"):
 ITF = [_line("M31384", "2020 03 04.40000"), _line("M31384", "2020 03 04.42000")]
 DES = _line("K23R67C", "2023 09 12.12345", "703")
 BLOB = "\n".join(ITF + [DES])
+MPC_KEYS = {"designations", "trksubs", "identification_type", "orbit"}
 SIGNED = dict(submit=True, submit_name="J. Smith", submit_email="js@example.org")
 
 
@@ -26,6 +31,10 @@ def _build(blob=BLOB, **kw):
     kw.setdefault("primary_desigs", ["2023 RC67"])
     kw.setdefault("lookup", lambda lines: {})
     return build_linkage(blob, ItfConfig(**SIGNED), **kw)
+
+
+def _keys(doc):
+    return {k for link in doc["links"].values() for k in link}
 
 
 def _names(doc):
@@ -57,16 +66,33 @@ def test_an_unnamed_tracklet_is_never_sent_until_a_person_accepts_it(monkeypatch
                                         json=lambda: {}))
     doc, err = _build()
     assert err is None and _names(doc) == ["M31384"] and T.unnamed(doc) == ["M31384"]
+    shown = []
+    assert submit_linkage(doc, ItfConfig(**SIGNED), dedup=False, log=shown.append)[0] is False
+    assert json.loads(shown[0]) == doc and _keys(doc) <= MPC_KEYS      # the dry run's print
     for verbatim in (False, True):
         sent, status, _msg = submit_linkage(doc, ItfConfig(**SIGNED), do_submit=True, dedup=False,
                                             verbatim=verbatim, log=lambda *_a: None)
         assert not sent and "database name of M31384" in status
     assert posted == []
     accepted = T.accept_printed_names(doc)
-    assert T.unnamed(doc) == ["M31384"]                   # the original keeps its mark
+    assert T.unnamed(doc) == ["M31384"] and T.unnamed(accepted) == []    # the original keeps it
     submit_linkage(accepted, ItfConfig(**SIGNED), do_submit=True, dedup=False,
                    log=lambda *_a: None)
-    assert len(posted) == 1 and T.MARK not in posted[0]["links"]["link_0"]
+    assert len(posted) == 1 and _keys(posted[0]) <= MPC_KEYS
+
+
+def test_the_json_never_shows_the_names_and_every_copy_keeps_them():
+    """Wrapping, signing, copying and pickling a document keep the fact; JSON drops it, so a
+    saved document gets it back from what was saved beside it."""
+    doc, _err = _build()
+    for other in (copy.deepcopy(doc), pickle.loads(pickle.dumps(doc)),
+                  signed_document(doc, "A. Person", "a@example.org"),
+                  link_draft(ordered_links(doc))):
+        assert T.unnamed(other) == ["M31384"] and _keys(other) <= MPC_KEYS
+    saved = json.loads(json.dumps(doc))
+    assert saved == doc and T.unnamed(saved) == []
+    assert T.unnamed(T.restore(saved, ["M31384", "OTHER"])) == ["M31384"]
+    assert T.restore(None, ["M31384"]) is None
 
 
 def test_a_neocp_object_keeps_its_neocp_id():
