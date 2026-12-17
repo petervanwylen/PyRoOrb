@@ -11,6 +11,7 @@ from astropy.time import Time
 import pyroorb.fit_object as fo
 import pyroorb.planetocentric as pc
 from pyroorb import constraint, egress, packing, satfit
+from pyroorb.itf.linkage import orbit_section
 from pyroorb.obs_sources import load_obscodes, observer_positions_batch
 from pyroorb.skycheck import natsat
 from pyroorb.web import engine_api, exporters, heldobs, satview
@@ -63,7 +64,10 @@ def test_a_short_arc_stays_with_its_planet(nights):
     assert fit.center == "saturn" and fit.center_held
     assert fit.n_observations() == len(obs) and fit.rms_residual() < 0.3
     assert el["bound"] and el["planetocentric_range_au"] < 0.2
+    # shown (with the page's note), never reported as determined nor sent to the MPC
     assert constraint.assess(fit) is None
+    assert not fit.is_determined and "Held to Saturn" in fit.determinacy()["headline"]
+    assert orbit_section(fit)[0] is None and "Held to Saturn" in orbit_section(fit)[1]
 
 
 @needs_de440
@@ -73,6 +77,7 @@ def test_a_long_arc_measures_the_orbit(nights):
     fit = fo.fit_orbit(obs, codes, desig="X1", center="saturn")
     el = _elements(fit)
     assert not fit.center_held and fit._ctx["ev"].prior is None
+    assert fit.is_determined and orbit_section(fit)[0] is not None
     assert fit.n_observations() == len(obs) and fit.rms_residual() < 0.3
     truth = np.asarray(fa.predict_state(fa.build_base_sim(EPOCH), EPOCH, _state(*PHOEBE),
                                         fit.epoch_tdb), float)

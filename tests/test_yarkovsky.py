@@ -138,3 +138,30 @@ def test_an_a2_far_too_strong_takes_the_comet_law(monkeypatch, ratio, comet_scor
     assert (rec and rec["applied"]) == moved
     if moved:
         assert "39 times too strong" in yarkovsky.label("comet_a2", {}, 19.6, {"law": rec})
+
+
+@pytest.mark.parametrize("rows, used, kept", [(0, False, False), (3, False, False), (3, True, True)])
+def test_only_radar_in_the_orbit_stands_in_for_the_jackknife(monkeypatch, rows, used, kept):
+    """An A2 whose sign flips without one tracklet: radar supplied but refused by the joint fit is
+    no evidence for it."""
+    import copy
+    from types import SimpleNamespace as N
+    import numpy as np
+    from pyroorb import radar
+    mask = np.ones(5, bool)
+    orbit = N(nongrav_params={"A2": 1e-15}, nongrav_sigmas={"A2": 3e-16}, radar=None,
+              rms_residual=lambda: 0.3, absolute_magnitude=lambda: (20.0, 0.1),
+              nongrav_jackknife_detail=lambda: {"A2": {"assessed": True, "spans_zero": True}})
+    monkeypatch.setattr(yarkovsky, "_Record", lambda fit: N(asteroids=False, solve_both=lambda: (
+        N(score=100.0, mask=mask, x=np.zeros(6)), N(score=80.0, mask=mask, x=np.zeros(7)))))
+    monkeypatch.setattr(yarkovsky, "_gravity_orbit", lambda record, grav: copy.copy(orbit))
+    monkeypatch.setattr(yarkovsky, "_optical_score", lambda f: 80.0)
+    monkeypatch.setattr(fo, "refine_nongrav", lambda *a, **k: orbit)
+
+    def refine(f, radar_rows, obscodes, verbose=False):
+        out = copy.copy(f)
+        out.radar = {"applied": used and f is orbit, "rows": [{"z": 0.1}] * len(radar_rows)}
+        return out
+    monkeypatch.setattr(radar, "refine_radar", refine)
+    _f, rec = yarkovsky.discover(orbit, {}, radar_rows=[{}] * rows)
+    assert rec["applied"] is kept

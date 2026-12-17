@@ -3,7 +3,7 @@
 PyRoOrb follows semantic versioning from 1.0.0; until then the 0.9.x releases may still
 change the Python API. 0.9.1 is the first release on PyPI.
 
-## Unreleased
+## 0.9.5 - 2026-12-17
 
 - A comet model with a perihelion offset, `comet_dt` (A1, A2, A3 and DT in days, positive when the
   activity peaks after perihelion). It is fitted only when asked for by name (`nongrav="comet_dt"`,
@@ -19,9 +19,9 @@ change the Python API. 0.9.1 is the first release on PyPI.
   Jacobian steps they changed nothing. `PYROORB_NG_RESCUE` and `PYROORB_NG_POLISH` no longer exist.
 - Fixed: the web page could not restore the session of some comets (47P, 61P).
 - A hand-kept list of objects whose non-gravitational model is fixed in advance instead of
-  discovered (`pyroorb.fixedmodels`). It holds one object: 2016 GW221 is fitted with
+  discovered (`pyroorb.fixedmodels`). It holds two: 2016 GW221 is fitted with
   `comet3` (A1, A2, A3), which keeps 232 of its 234 observations where the discovered
-  Yarkovsky model kept 229. `nongrav="none"` and a named model still win.
+  Yarkovsky model kept 229, and (433) Eros with gravity alone. `nongrav="none"` and a named model still win.
 - Sky check: a natural satellite whose orbit rests on less than one revolution of
   observations (75 of the MPC's 393) is reliable only near them. Farther than one arc length
   from its observed arc it is still listed, with `orbit_uncertain`, and is never given as a
@@ -42,15 +42,25 @@ change the Python API. 0.9.1 is the first release on PyPI.
 - Fixed: the sky check placed (134340) Pluto by integrating its catalogue orbit, which the
   integrator's own Pluto throws (34' off after half a year: a field on Pluto did not list
   it). Its position is now read from DE440.
-
-- The identification JSON never carries a field of PyRoOrb's own: a tracklet whose database name was
-  not found is reported beside it (the caution, and the batch CSV's `unnamed_tracklets` column).
-- Fixed: an orbit about a planet failed ("number of residuals is less than the number of
-  variables") when one observation stood alone, more than 40 days from the others, and the first
-  run of observations fitted badly.
-- Fixed: `comet_dt` failed where numba has no writable folder for its cache.
-- The second opinion on a single-tracklet find's chimera warning takes at most four fits (it took one
-  per observation of the object, up to 40).
+- Asteroids: a transverse force A2 is also kept at 3 sigma when it is no more than the Yarkovsky
+  effect can give a body of that size; one too strong for its size is not called Yarkovsky. Every
+  fit uses finer Jacobian steps, so some orbits end lower than before.
+- Comets: the models A1 alone and A2 alone compete, and a richer model must earn its terms over
+  the best simpler one.
+- An orbit about a giant planet is searched for there (`center=`, `--center`, the web page's
+  "orbit about" menu, or a satellite's own designation). On an arc too short to measure it the
+  orbit is held near the planet: shown with a note, not reported as determined
+  (`fit.is_determined`), and left out of MPC identification documents. The web page draws a
+  satellite's path about its planet, and the exports can be centred on the planet.
+- ITF search: a find grown from one or two nights is judged by how many unrelated tracklets would
+  fit as well by chance, instead of by the length of its arc, so more true links come without a
+  chimera warning. A document names each tracklet by its database trksub, not by columns 6-12 of
+  its line; one whose name is not found is never sent automatically.
+- Identification checks: an identification with exceptions can be submitted for a NEO or an object
+  on the NEOCP.
+- The range profile of a single tracklet takes about a quarter of the time.
+- Web page: the object box takes up to 25 designations; the O-C plot's range can be locked or typed;
+  a restored session is a full copy of its fit (station sigmas, perturber field and radar were lost).
 
 ## 0.9.4 - 2026-12-04
 

@@ -127,6 +127,24 @@ def _finite(x):
     return x if math.isfinite(x) else None
 
 
+def determinacy(fit):
+    """Do the observations determine this orbit?  None when they do, else what is open.
+
+    :func:`assess`, which decides whether an orbit is SHOWN, and one case more: an orbit held to
+    its planet (``center_held``) is worth showing, with its note, but its distance from the planet
+    is the prior's and not the arc's.  Asked by ``FittedOrbit.determinacy`` and by the MPC
+    document's orbit block."""
+    if not getattr(fit, "center_held", False):
+        return assess(fit)
+    return {**_banner(fit, "held"),
+            "headline": f"Held to {str(fit.center).capitalize()} \u2014 the arc does not measure "
+                        "the orbit",
+            "detail": "The observations do not measure how far in front of or behind the planet "
+                      "the object is, so it is kept close by: the orbit is one that fits.",
+            "ranges": None, "ranges_method": None, "ranges_pct": list(RANGE_PCT),
+            "digest2": None}
+
+
 @fit_covariance
 def assess(fit, n_mc=300, rng_seed=0):
     """Describe an essentially-unconstrained orbit, or return None if well determined.

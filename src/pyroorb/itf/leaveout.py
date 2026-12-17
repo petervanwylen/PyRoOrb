@@ -248,7 +248,7 @@ def _sky_cov(row):
 def measure(unit_lines, combined_obs80, obscodes, registry=None, max_sec=30.0):
     """Leave ``unit_lines`` out of ``combined_obs80``, refit, and measure them.
 
-    Returns ``{"confirmed", "smaj", "miss", "D", "walk", "tracklets"}`` (the unit takes
+    Returns ``{"confirmed", "smaj", "smin", "miss", "D", "walk", "tracklets"}`` (the unit takes
     its worst tracklet) or ``{"confirmed": False, "error": ...}`` -- never raises.
     """
     from pyroorb.ephemerides import compute_ephemeris
@@ -281,13 +281,13 @@ def measure(unit_lines, combined_obs80, obscodes, registry=None, max_sec=30.0):
             g[-1].append((jd, dE, dN))
             if i == len(order) // 2:
                 mid = row
-        smaj = mid["unc_smaj_arcsec"]
+        smaj, smin = mid["unc_smaj_arcsec"], mid["unc_smin_arcsec"]
         cov = _sky_cov(mid)
         ts = [dict(tracklet_stats(stn, pts, cov), station=stn)
               for stn, runs in groups.items() for pts in runs]
     except Exception as ex:                              # noqa: BLE001
         return {"confirmed": False, "error": f"{type(ex).__name__}: {ex}"}
-    out = {"smaj": smaj, "miss": max(t["miss"] for t in ts), "D": max(t["D"] for t in ts),
+    out = {"smaj": smaj, "smin": smin, "miss": max(t["miss"] for t in ts), "D": max(t["D"] for t in ts),
            "walk": max(t["walk"] for t in ts), "tracklets": ts}
     out["n_min"] = min(t["n"] for t in ts)
     out["confirmed"] = bool(smaj <= MAX_SIGMA_ARCSEC and out["miss"] <= MAX_MISS_ARCSEC

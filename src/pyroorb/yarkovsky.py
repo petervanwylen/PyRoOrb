@@ -12,7 +12,7 @@ Asteroid discovery has two tests, asked in this order:
    * ``size_plausible``: |A2| is at most ``MAX_SIZE_RATIO`` = 2 times the largest Yarkovsky A2 a
      body of that absolute magnitude should have, scaled from (101955) Bennu as 1 / diameter.
 
-   and, where no radar decides, the sign of A2 must survive leaving out any one tracklet.
+   and, unless the radar is solved into the orbit, the sign of A2 must survive leaving out any one tracklet.
 
    These are the criteria of the published surveys (Del Vigna et al. 2018: SNR >= 3 and S <= 2;
    Fenucci et al. 2024: SNR >= 3 and agreement with the size). JPL's A2 values show the gap the
@@ -152,7 +152,8 @@ class _Orbit:
 
 
 class _Record:
-    """The optical record of a gravity fit, solved under gravity (model None) or Yarkovsky."""
+    """The optical record of a gravity fit, solved under gravity (model None), Yarkovsky, or any
+    other A1/A2/A3 model of nongrav.MODELS."""
 
     def __init__(self, fit):
         import pyroorb.fit_object as fo
@@ -165,7 +166,7 @@ class _Record:
     def _problem(self, idx, model):
         import pyroorb.fit_object as fo
         import pyroorb.nongrav as ng
-        ev, spec = self.ev, ng.model(MODEL)
+        ev, spec = self.ev, ng.model(model or MODEL)
         free = ng.free_indices(model) if model else []
         return fo._make_ng_residual(
             self.backend, self.ctx["epoch_tdb"], ev.times_tdb[idx], [ev.Robs[i] for i in idx],
@@ -329,6 +330,7 @@ def discover(fit, obscodes, radar_rows=(), verbose=False, screened=False):
     y = fo.refine_nongrav(fit, MODEL, mask=yark.mask, seed_state=yark.x, revert_if_worse=False,
                           asteroids=record.asteroids)
     g, g_score = _with_radar(g, grav.score, radar_rows, obscodes, verbose)
+    optical = y
     y, y_score = _with_radar(y, yark.score, radar_rows, obscodes, verbose)
     gain, a2 = g_score - y_score, float(y.nongrav_params["A2"])
     rec.update(gain=round(gain, 2), score_gravity=round(g_score, 2), score_model=round(y_score, 2),
@@ -339,7 +341,8 @@ def discover(fit, obscodes, radar_rows=(), verbose=False, screened=False):
     if not size_plausible(a2, H):
         return declined(f"A2 is {rec['size_ratio']:g} times the most a body of H = {H:.1f} should "
                         "have; only the strict test can keep it")
-    if not radar_rows and not _sign_survives_jackknife(y):
+    # the jackknife leaves out optical tracklets: asked unless the delivered orbit holds the radar
+    if y is optical and not _sign_survives_jackknife(y):
         return declined("the sign of A2 does not survive leaving out one tracklet")
     rec.update(applied=True, model=MODEL, reason=None, params=dict(y.nongrav_params),
                sigmas=dict(y.nongrav_sigmas), rms=y.rms_residual())

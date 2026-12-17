@@ -5778,13 +5778,16 @@ class FittedOrbit:
         -----
         A single tracklet is judged by its range profile (does the astrometry pin the
         distance at all?), never by U or the number of observations. Computed once per
-        fitted state and included-observation set (``constraint.assess``).
+        fitted state and included-observation set (``constraint.determinacy``).
+
+        An orbit about a planet that the arc does not measure (``center_held``) is not
+        determined: it is held near the planet, and is one orbit that fits.
         """
         key = (np.asarray(self._state, float).tobytes(), np.asarray(self._mask).tobytes())
         cached = getattr(self, "_determinacy_memo", None)
         if cached is None or cached[0] != key:
             from pyroorb import constraint
-            cached = (key, constraint.assess(self))
+            cached = (key, constraint.determinacy(self))
             self._determinacy_memo = cached
         return cached[1]
 

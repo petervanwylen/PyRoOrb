@@ -108,9 +108,10 @@ def full_A(name, free_values):
 
 
 def vector_of(params):
-    """The physical vector of a {name: value} mapping, absent entries 0; four long with a DT."""
+    """The physical vector of a {name: value} mapping, absent entries 0; four long when it has a
+    DT, a fitted zero included (its covariance row needs the axis)."""
     params = params or {}
-    return [float(params.get(p, 0.0) or 0.0) for p in (A_AXES if params.get("DT") else A_AXES[:3])]
+    return [float(params.get(p, 0.0) or 0.0) for p in (A_AXES if "DT" in params else A_AXES[:3])]
 
 
 # --- physical-plausibility constants & helpers -----------------------------------

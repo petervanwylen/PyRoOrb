@@ -2652,12 +2652,11 @@ SR_SEARCH_CAUTION = ("the ITF search that grew this find judged it only a possib
 
 def _sr_chimera_cautions(seed_text, itf_text, obscodes, core_text=None):
     """The chimera warnings on a single-tracklet find
-    (:func:`itf.srsearch.chimera_warnings_short_seed`: the 2-3 night chimera guard at 1-3
-    nights, asking every tracklet, the seed's own included; the link scorers at 3+ nights)
-    -- the rule that keeps the NEOCP monitor from sending the same kind of find.  They join
-    the result's warnings, so they are shown as caution banners and must be acknowledged
-    before the find can be submitted.  ``core_text`` is the single-tracklet link, judged
-    on its own as well when the full search added more."""
+    (:func:`itf.srsearch.chimera_warnings_short_seed`: the chance count over the whole
+    linkage, the seed included, and the link scorers at 3+ nights) -- the rule that keeps the
+    NEOCP monitor from sending the same kind of find.  They join the result's warnings, so
+    they are shown as caution banners and must be acknowledged before the find can be
+    submitted.  ``core_text`` is the single-tracklet link, when the full search added more."""
     from pyroorb.itf import srsearch
     return list(srsearch.chimera_warnings_short_seed(seed_text, itf_text, obscodes,
                                                      core_text=core_text))

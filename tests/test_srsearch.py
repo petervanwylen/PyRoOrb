@@ -339,56 +339,6 @@ def test_guard_result_asks_only_the_added_tracklets(monkeypatch):
     assert why.startswith(sr.CHIMERA_GUARD_WARNING) and "two nights" in why
 
 
-def test_guard_short_seed_asks_the_seed_too(monkeypatch):
-    """A short seed vouches for nothing: its own tracklet must be predicted by the rest, so a
-    chain of another object's tracklets cannot vouch for itself."""
-    seed = _tracklet(1, "G96", "SEED001")
-    itf = _tracklet(4, "703", "ZT00001") + _tracklet(9, "I41", "ZT00002")
-    seen = []
-
-    def measure(unit, combined, oc):
-        seen.append(unit[0][77:80])
-        return {"smaj": 0.5, "miss": 9.0 if unit[0][77:80] == "G96" else 0.4,
-                "n_min": len(unit)}
-    _measuring(monkeypatch, measure)
-    (why,) = sr.chimera_warnings_short_seed("\n".join(seed), "\n".join(itf), {})
-    assert "G96" in why
-    assert "G96" in seen
-    assert sr.chimera_warnings_short_seed("\n".join(seed), "", {}) == [
-        sr.CHIMERA_GUARD_WARNING + "no ITF tracklet to judge"]
-
-
-def test_a_grown_handoff_also_judges_the_sr_link_on_its_own(monkeypatch):
-    """At 4+ nights the guard is skipped because the search's gates judged the tracklets --
-    but the SR link rode in that search's seed, so seed + SR link is judged as a linkage of
-    its own too (where, at 1-3 nights, the guard runs)."""
-    seed = _tracklet(1, "G96", "SEED001")
-    core = _tracklet(2, "703", "ZT00001")
-    added = _tracklet(5, "I41", "ZT00002") + _tracklet(9, "F51", "ZT00003")
-    judged = []
-
-    def fake(combined, unit_text, obscodes, what="ITF tracklet", unvouched=False,
-             own_lines=None):
-        n = sr.linkage_shape(combined)[0]
-        assert own_lines == seed                       # the seed is the object's own arc
-        judged.append((n, unvouched))
-        return [f"warning at {n} nights"]
-    monkeypatch.setattr(sr, "chimera_warnings", fake)
-    out = sr.chimera_warnings_short_seed("\n".join(seed), "\n".join(core + added), {},
-                                         core_text="\n".join(core))
-    assert judged == [(4, False), (2, True)]          # the whole as usual; the SR link unvouched
-    assert out == ["warning at 4 nights", "warning at 2 nights"]
-    judged.clear()
-    # nothing added beyond the SR link: one judgement, the whole -- which IS that link
-    sr.chimera_warnings_short_seed("\n".join(seed), "\n".join(core), {},
-                                   core_text="\n".join(core))
-    assert judged == [(2, True)]
-    judged.clear()
-    # no SR link at all (a regular search's find): the usual rule
-    sr.chimera_warnings_short_seed("\n".join(seed), "\n".join(core + added), {})
-    assert judged == [(4, False)]
-
-
 def test_sr_then_itf_names_the_link_unvouched_and_never_transmits(monkeypatch):
     link = sr.SrLink(trkids=["T1"], kind="pair", lines={"T1": ["LINE-T1"]}, sr_chi2=1.0,
                      dts=[1.0], fit={})
@@ -484,12 +434,12 @@ def test_guard_short_seed_keeps_every_line_whole(monkeypatch):
     def measure(unit, combined, oc):
         units.append(list(unit))
         combos.append(combined)
-        return {"smaj": 0.5, "miss": 0.4, "n_min": len(unit)}
+        return {"smaj": 0.5, "smin": 0.5, "miss": 0.4, "D": 0.8, "n_min": len(unit)}
     _measuring(monkeypatch, measure)
     ws = sr.chimera_warnings_short_seed("\n" + "\n".join(seed) + "\n",
                                         "\n".join(itf) + "\n\n", {})
     assert ws == []
-    assert sorted(len(u) for u in units) == [2, 3]
+    assert [len(u) for u in units] == [2]             # one ITF night: its test is the seed's too
     assert combos[0].splitlines() == seed + itf
     assert all(ln[:5] == "     " for u in units for ln in u)
 
@@ -509,34 +459,25 @@ def test_a_guard_that_cannot_run_has_not_confirmed(monkeypatch):
 
 # ------------------------------------------------- one chimera rule, by night count
 
-def _rule(lines, measure_ok=True, scorer_says=None, unvouched=False, no_scorer=False,
-          smaj=0.5, own=None, neo=79.0, strict_says=None, asked=None):
-    """chimera_warnings on ``lines`` with a stub leave-out, a stub digest2 score and a stub
-    link scorer (``strict_says``: its answer by the stricter bar); returns (warnings, guard
-    asked, scorer asked).  ``own`` -- the lines that are the object's own arc."""
+def _rule(lines, measure_ok=True, scorer_says=None):
+    """chimera_warnings on ``lines`` with a stub leave-out and a stub link scorer; returns
+    (warnings, guard asked, scorer asked)."""
     from pyroorb.itf import leaveout, linkscore
-    asked = {} if asked is None else asked
-    asked.update(guard=0, scorer=0, strict=0)
-
-    def strict(text, oc):
-        asked["strict"] += 1
-        return strict_says
+    asked = {"guard": 0, "scorer": 0}
 
     def measure(u, c, oc):
         asked["guard"] += 1
-        return {"smaj": smaj, "miss": 0.4 if measure_ok else 9.0, "n_min": len(u)}
+        return {"smaj": 0.5, "miss": 0.4 if measure_ok else 9.0, "n_min": len(u)}
 
     def scorer(text, oc):
         asked["scorer"] += 1
         return scorer_says
-    scorer.unvouched = strict
     text = "\n".join(lines) + "\n"
     mp = pytest.MonkeyPatch()
     mp.setattr(leaveout, "measure", measure)
-    mp.setattr(sr, "unit_neo_score", lambda u, oc: neo)
-    linkscore.set_for_tests([] if no_scorer else [scorer])
+    linkscore.set_for_tests([scorer])
     try:
-        ws = sr.chimera_warnings(text, text, {}, unvouched=unvouched, own_lines=own)
+        ws = sr.chimera_warnings(text, text, {})
     finally:
         mp.undo()
         linkscore.set_for_tests(())
@@ -559,54 +500,6 @@ def test_chimera_rule_three_nights_asks_the_guard_and_the_scorers():
     assert g and s and len(ws) == 1 and "2-3 night chimera guard" in ws[0]
 
 
-def test_three_nights_a_loose_prediction_is_left_to_the_scorers():
-    """Two nights rarely predict a third to 10": of 15 true three-night links of two-night
-    seeds none was confirmed, while all 10 false ones spanned 26-60 d and scored >= 0.90.
-    On a single-tracklet find the leave-out objects only where it can judge; the tracklet
-    it passes over must look like a near-Earth object's, and the scorers answer by their
-    stricter bar."""
-    from pyroorb.itf import linkscore
-    own = _tracklet(1) + _tracklet(3)
-    lines = own + _tracklet(6)
-    # loose and nowhere near: passed over, and the scorer is asked by its stricter bar
-    asked = {}
-    ws, g, _s = _rule(lines, measure_ok=False, smaj=90.0, own=own, asked=asked,
-                      scorer_says="the ordinary bar is not asked")
-    assert g and ws == [] and asked["strict"] == 1 and asked["scorer"] == 0
-    # the stricter bar objects: its warning, and none from the leave-out
-    ws, _g, _s = _rule(lines, measure_ok=False, smaj=90.0, own=own,
-                       strict_says="the model objects")
-    assert ws == [sr.CHIMERA_WARNING + "the model objects"]
-    # a main-belt-looking tracklet the rest cannot predict is refused, whatever the score
-    for neo in (2.4, None):
-        (w,) = _rule(lines, measure_ok=False, smaj=90.0, own=own, neo=neo)[0]
-        assert w.startswith(sr.CHIMERA_GUARD_WARNING) and "too uncertain" in w
-        assert "digest2" in w
-    # the object's own tracklets are not asked for a digest2 score
-    assert _rule(lines, measure_ok=False, smaj=90.0, own=lines, neo=0.0)[0] == []
-    # no verdict (cannot score, none installed): the leave-out's refusal stands
-    for kw in ({"strict_says": linkscore.NO_VERDICT}, {"no_scorer": True}):
-        (w,) = _rule(lines, measure_ok=False, smaj=90.0, own=own, **kw)[0]
-        assert w.startswith(sr.CHIMERA_GUARD_WARNING) and "too uncertain" in w
-    # nothing passed over: the scorer answers by its ordinary bar
-    asked = {}
-    assert _rule(lines, own=own, asked=asked)[0] == []
-    assert asked["scorer"] == 1 and asked["strict"] == 0
-    # not a single-tracklet find (a regular search's result): every tracklet is asked
-    (w,) = _rule(lines, measure_ok=False, smaj=90.0, scorer_says=None)[0]
-    assert w.startswith(sr.CHIMERA_GUARD_WARNING) and "too uncertain" in w
-    # a tight prediction that misses still objects, scorer or not
-    (w,) = _rule(lines, measure_ok=False, smaj=4.0, own=own)[0]
-    assert "not predicted" in w
-    # two nights: the guard alone, a loose prediction refuses
-    two = _tracklet(1) + _tracklet(3)
-    (w,) = _rule(two, measure_ok=False, smaj=90.0, own=two[:3])[0]
-    assert "too uncertain" in w
-    # the arc cap stands at three nights whatever the scorer says
-    (w,) = _rule(own + _tracklet(20), smaj=90.0, own=own)[0]
-    assert "three nights spanning" in w
-
-
 def test_the_mislinkage_scorer_carries_a_stricter_bar(monkeypatch):
     """A linkage holding a tracklet nothing else could judge must score under 0.01, not
     0.1: the true three-night links inside the arc cap scored <= 0.0045."""
@@ -623,30 +516,6 @@ def test_the_mislinkage_scorer_carries_a_stricter_bar(monkeypatch):
     assert len(objections) == 1 and not failed
     # a scorer with no stricter variant is asked as it is
     assert linkscore.judge("x", {}, scorers=[lambda t, o: None], unvouched=True) == ([], [])
-
-
-def test_three_nights_a_single_observation_is_judged_by_its_position(monkeypatch):
-    """One observation has no rate to check; where it is predicted tightly and sits there,
-    a three-night single-tracklet find carries no objection for it."""
-    from pyroorb.itf import linkscore
-    lone = [_obs80(3, "G96")]
-    lines = _tracklet(1) + lone + _tracklet(6)
-    text = "\n".join(lines) + "\n"
-    miss = {"v": 0.4}
-    _measuring(monkeypatch, lambda u, c, o: {"smaj": 0.5, "miss": miss["v"] if len(u) == 1 else 0.4,
-                                              "n_min": len(u)})
-    linkscore.set_for_tests([lambda t, o: None])
-    try:
-        own = lines[:3]
-        assert sr.chimera_warnings(text, text, {}, own_lines=own) == []
-        miss["v"] = 9.0
-        (w,) = sr.chimera_warnings(text, text, {}, own_lines=own)
-        assert "single observation" in w
-        # not a single-tracklet find: one observation is never vouched for
-        miss["v"] = 0.4
-        assert sr.chimera_warnings(text, text, {})
-    finally:
-        linkscore.set_for_tests(())
 
 
 def test_a_scorer_objection_is_asked_again_without_one_own_observation(monkeypatch):
@@ -721,26 +590,6 @@ def test_chimera_rule_four_nights_never_asks_the_guard():
     # a scorer that cannot score it: still no guard on a linkage the search's gates judged
     from pyroorb.itf import linkscore
     ws, g, _s = _rule(lines, measure_ok=False, scorer_says=linkscore.NO_VERDICT)
-    assert g == 0 and ws == []
-
-
-def test_an_unvouched_four_night_link_no_scorer_can_score_is_reported_unjudged():
-    """The SR link rode in the regular search's seed: no search gate judged it.  At 4+
-    nights the scorers judge it alone (the one rule); when none can, it is reported
-    unjudged -- a not-run warning, never read as clean -- and the 2-3 night guard, which
-    kept 27 of 44 true 4+ night links, is never asked."""
-    from pyroorb.itf import linkscore
-    lines = _tracklet(1) + _tracklet(3) + _tracklet(6) + _tracklet(9)
-    ws, g, s = _rule(lines, measure_ok=False, scorer_says=None, unvouched=True)
-    assert g == 0 and s == 1 and ws == []                    # a verdict: the scorer alone
-    ws, g, s = _rule(lines, measure_ok=False, scorer_says="the model objects", unvouched=True)
-    assert g == 0 and ws == [sr.CHIMERA_WARNING + "the model objects"]
-    ws, g, s = _rule(lines, measure_ok=False, scorer_says=linkscore.NO_VERDICT,
-                     unvouched=True)
-    assert g == 0 and s == 1 and ws == [sr.UNJUDGED] and sr.not_run(ws[0])
-    ws, g, _s = _rule(lines, measure_ok=False, unvouched=True, no_scorer=True)
-    assert g == 0 and ws == [sr.UNJUDGED]
-    ws, g, _s = _rule(lines, scorer_says=linkscore.NO_VERDICT)   # a link a search gate judged
     assert g == 0 and ws == []
 
 
@@ -956,3 +805,153 @@ def test_sr_search_never_links_the_seeds_own_detections(monkeypatch):
     res = sr.sr_search(seed, Source(), {}, cfg=sr.SrConfig())
     assert fitted == ["ZT00002"] and res.link.trkids == ["NEW"]
     assert res.proposals[0]["why"] == "the seed's own detections"
+
+
+# ------------------------------------------------- a single-tracklet find: the chance count
+
+TIGHT = {"smaj": 0.3, "smin": 0.2, "miss": 0.3, "D": 0.8, "walk": 0.2, "n_min": 3}
+#: expected 10 times by chance at one night and no digest2 score
+LOOSE = {"smaj": 2000.0, "smin": 1000.0, "miss": 900.0, "D": 0.5, "walk": 0.2, "n_min": 3}
+
+
+def _find(seed, itf, core=None, measure=None, neo=79.0, says=None, strict_says=None,
+          scorers=True):
+    """``chimera_warnings_short_seed`` with stubs: ``measure(unit) -> dict``, the digest2
+    score, and a link scorer's ordinary and stricter answers."""
+    from pyroorb.itf import leaveout, linkscore
+
+    def scorer(text, oc):
+        return says
+    scorer.unvouched = lambda text, oc: strict_says
+    mp = pytest.MonkeyPatch()
+    mp.setattr(leaveout, "measure", lambda u, c, oc: dict((measure or (lambda _u: TIGHT))(u)))
+    mp.setattr(sr, "unit_neo_score", lambda u, oc: neo)
+    mp.setattr(sr, "set_aside_own", lambda *a, **k: None)
+    linkscore.set_for_tests([scorer] if scorers else [])
+    try:
+        return sr.chimera_warnings_short_seed("\n".join(seed), "\n".join(itf), {},
+                                              core_text="\n".join(itf if core is None else core))
+    finally:
+        mp.undo()
+        linkscore.set_for_tests(())
+
+
+def test_the_chance_count_scales_with_area_nights_and_rarity():
+    n = sr.chance_matches(LOOSE, 1.0)
+    assert n == pytest.approx(math.pi * 2000 * 1000 / 3600 ** 2 * sr.CHANCE_DENSITY, rel=1e-3)
+    assert sr.chance_matches(LOOSE, 9.0) == pytest.approx(9 * n)          # nights searched
+    assert sr.chance_matches(LOOSE, 1.0, 99.4) == pytest.approx(n * 0.0047)
+    assert sr.chance_matches({**LOOSE, "D": 2.0}, 1.0) == pytest.approx(4 * n)
+    assert sr.chance_matches({"error": "leave-out fit failed"}, 1.0) == math.inf
+    assert sr.neo_fraction(None) == 1.0 and sr.neo_fraction(0.4) == 1.0
+    fr = [sr.neo_fraction(x) for x in range(0, 101)]
+    assert fr == sorted(fr, reverse=True)
+
+
+def test_a_two_night_find_is_judged_by_chance_not_by_its_span():
+    seed, itf = _tracklet(1), _tracklet(10)
+    assert _find(seed, itf) == []                                  # nine days: no cap
+    pair = {**LOOSE, "smaj": 2400.0, "smin": 60.0}
+    assert _find(seed, itf, measure=lambda u: pair, neo=99.4) == []
+    (w,) = _find(seed, itf, measure=lambda u: pair, neo=2.0)       # a main-belt partner
+    assert w.startswith(sr.CHANCE_WARNING) and "unrelated ITF tracklets" in w and " UT)" in w
+    (w,) = _find(seed, itf, measure=lambda u: {"error": "leave-out fit failed"})
+    assert "could not be predicted" in w
+    (w,) = _find(seed, itf[:1], measure=lambda u: {**TIGHT, "n_min": 1})
+    assert "single observation" in w                               # no motion to check
+    (w,) = _find(seed, _tracklet(1, "703"))
+    assert "single night" in w
+    assert "no ITF tracklet" in _find(seed, [])[0]
+
+
+def test_a_small_area_never_excuses_a_miss():
+    """A field neighbour 20" off a 0.3" prediction covers little sky; it still misses."""
+    (w,) = _find(_tracklet(1), _tracklet(3),
+                 measure=lambda u: {**TIGHT, "miss": 20.0, "D": 60.0})
+    assert "is not where the rest of the linkage puts it" in w
+
+
+def test_a_grown_find_is_judged_whole():
+    """The single-tracklet link is confirmed by the tracklets found after it: judged without
+    them, finds of four and eight nights were refused for a two- or three-night core."""
+    seed, core = _tracklet(28, "G96", "SEED001"), _tracklet(6, "703", "ZT00001")
+    itf = core + _tracklet(2, "F51", "ZT00002") + _tracklet(16, "F52", "ZT00003")
+    seen = []
+
+    def measure(u):
+        seen.append(u[0][77:80])
+        return TIGHT
+    assert _find(seed, itf, core=core, measure=measure) == []
+    assert sorted(seen) == ["703", "F51", "F52", "G96"]            # the seed is asked too
+    # the linked tracklets vouch for each other, not for the seed: the stricter bar decides
+    chain = lambda u: LOOSE if u[0][77:80] == "G96" else TIGHT     # noqa: E731
+    assert _find(seed, itf, core=core, measure=chain) == []
+    assert _find(seed, itf, core=core, measure=chain, strict_says="the model objects") == [
+        sr.CHIMERA_WARNING + "the model objects"]
+    (w,) = _find(seed, itf, core=core, measure=chain, scorers=False)
+    assert w.startswith(sr.CHANCE_WARNING) and "the object's own arc" in w
+    # and a scorer's ordinary objection stands on a confirmed one
+    assert _find(seed, itf, core=core, says="the model objects") == [
+        sr.CHIMERA_WARNING + "the model objects"]
+
+
+def test_three_nights_need_the_place_or_the_stricter_score():
+    from pyroorb.itf import linkscore
+    seed, itf = _tracklet(1) + _tracklet(2), _tracklet(30, "703")
+    some = {**LOOSE, "smaj": 300.0, "smin": 60.0, "D": 0.5}        # 0.1 < count < 1
+    assert 0.1 < sr.chance_matches(some, 28.0, 10.0) < 1
+    assert _find(seed, itf, measure=lambda u: some, neo=10.0) == []
+    (w,) = _find(seed, itf, measure=lambda u: some, neo=10.0,
+                 strict_says=linkscore.NO_VERDICT)
+    assert w.startswith(sr.CHANCE_WARNING)
+    # expected more than once by chance: refused whatever the score
+    (w,) = _find(seed, itf, measure=lambda u: LOOSE, neo=10.0)
+    assert w.startswith(sr.CHANCE_WARNING)
+
+
+def test_tracklets_of_one_night_do_not_vouch_for_each_other():
+    units = sr._night_units(_tracklet(5, "703", "ZT00001") + _tracklet(5, "I41", "ZT00002")
+                            + _tracklet(8, "F51", "ZT00003"))
+    assert [len(n) for n in units] == [2, 1]
+
+
+def test_four_nights_the_gates_or_a_scorer_judged_are_not_asked_the_chance_count():
+    from pyroorb.itf import linkscore
+    seed = _tracklet(1) + _tracklet(2)
+    itf = _tracklet(5, "703") + _tracklet(30, "F51")
+    loose = lambda u: LOOSE                                        # noqa: E731
+    assert _find(seed, itf, measure=loose) == []                   # the link alone: scored
+    assert _find(seed, itf, measure=loose, says="the model objects") == [
+        sr.CHIMERA_WARNING + "the model objects"]
+    # unscorable: confirmed by the count, or unjudged
+    assert _find(seed, itf, says=linkscore.NO_VERDICT) == []
+    assert _find(seed, itf, measure=loose, says=linkscore.NO_VERDICT) == [sr.UNJUDGED]
+    # a regular search's find: its own gates judged it
+    assert _find(seed, itf, core=[], measure=loose, says=linkscore.NO_VERDICT) == []
+
+
+def test_a_chance_count_that_cannot_run_has_not_confirmed():
+    def boom(u):
+        raise RuntimeError("leave-out exploded")
+    (w,) = _find(_tracklet(1), _tracklet(3), measure=boom)
+    assert w == sr.CHECK_NOT_RUN + "the chance count (RuntimeError)" and sr.not_run(w)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["CF924P2", "CF93RR2", "C471AZ1"])
+def test_real_short_seed_finds_carry_no_warning(name):
+    """Three NEOCP objects with their ITF tracklets, once refused by the arc caps or by judging
+    the first link alone."""
+    import json
+    from pathlib import Path
+    from pyroorb import obs_sources
+    from pyroorb.itf import linkscore
+    case = json.loads((Path(__file__).parent / "data" / "short_seed_finds.json")
+                      .read_text(encoding="utf-8"))[name]
+    oc = obs_sources.load_obscodes()
+    linkscore.set_for_tests(None)
+    try:
+        assert sr.chimera_warnings_short_seed("\n".join(case["seed"]), "\n".join(case["itf"]),
+                                              oc, core_text="\n".join(case["core"])) == []
+    finally:
+        linkscore.set_for_tests(())

@@ -76,6 +76,7 @@ def test_dt_travels_in_days_beside_the_accelerations():
     assert ng.full_A("comet_dt", [1, 2, 3, -1.5]) == pytest.approx([1e-8, 2e-8, 3e-8, -15.0])
     assert ng.vector_of({"A1": 1e-9, "A2": 2e-9}) == [1e-9, 2e-9, 0.0]
     assert ng.vector_of({"A2": 2e-9, "DT": 4.0}) == [0.0, 2e-9, 0.0, 4.0]
+    assert ng.vector_of({"A2": 2e-9, "DT": 0.0}) == [0.0, 2e-9, 0.0, 0.0]     # fitted, at zero
 
 
 def test_jacobian_column_of_dt():
@@ -108,6 +109,12 @@ def test_a_named_offset_fit_starts_from_the_three_coefficients():
     three, four = (fo.refine_nongrav(fit, m, mask=mask, revert_if_worse=False)
                    for m in ("comet3", "comet_dt"))
     assert four.rms_normalized() <= three.rms_normalized() * (1 + 1e-6)
+    at_zero = fo.refine_nongrav(fit, "comet_dt", mask=mask, revert_if_worse=False)
+    at_zero.nongrav_params["DT"] = 0.0
+    import pyroorb
+    assert len(pyroorb.sample_orbits(at_zero, n=20)) == 20
+    t0 = at_zero.epoch_jd()
+    assert len(pyroorb.ephemeris(at_zero, t0, t0 + 2.0)) == 3
     assert list(four.nongrav_params) == ["A1", "A2", "A3", "DT"]
     assert four.nongrav_params["DT"] != 0.0 and 0.0 < four.nongrav_sigmas["DT"] < 1e4
     cov, names = four.parameter_covariance()

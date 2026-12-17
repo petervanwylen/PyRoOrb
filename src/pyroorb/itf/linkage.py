@@ -454,8 +454,9 @@ def orbit_section(fit):
     that qualified the orbit, exactly as an MPCORB line does
     (``web/server._orbit_export_refusal``).  So it is omitted when
 
-    * the arc does not determine an orbit (``constraint.assess``, the one
-      verdict the elements panel and the exports obey) -- including when the
+    * the arc does not determine an orbit (``constraint.determinacy``: the
+      verdict the elements panel and the exports obey, and an orbit held to its
+      planet, which they show with a note this block cannot carry) -- including when the
       user opted into a display orbit anyway: ``nominal_optin`` may pick its
       orbit by the population PRIOR, which is display-only and must never
       feed an MPC product (``popprior``);
@@ -484,7 +485,7 @@ def orbit_section(fit):
         out[key] = round(v, _ORBIT_DECIMALS[key])
     try:
         from pyroorb import constraint
-        verdict = constraint.assess(fit)
+        verdict = constraint.determinacy(fit)
     except Exception:
         verdict = None                 # the guard must never cost the linkage
     if verdict:
