@@ -7,7 +7,8 @@ adds only the two pieces the heliocentric pipeline lacks:
 
   1. A way into the right minimum (``satfit.py``). Ordinary angles-only IOD produces garbage for
      a satellite because a short arc cannot resolve the topocentric range; an object inside a
-     planet's Hill sphere sits near the planet's known distance, and the search starts there.
+     giant planet's Hill sphere sits near the planet's known distance, and the search starts
+     there. For Earth the range must instead be solved from the directions (earthfit.py).
 
   2. Planetocentric element reporting (``planetocentric_elements`` / ``report``): reframe the
      converged heliocentric state onto the planet, compute classical elements with the
@@ -36,9 +37,8 @@ import astropy.units as u
 from pyroorb.forward_model import MU_SUN, PLANETS, los_unit
 from pyroorb.orbital_elements import element_vector, ELEM_NAMES
 
-# The validated v1 targets. Inner planets are accepted (the math is identical) but flagged
-# unvalidated -- no satellite-kernel perturbers / J2 either way, and a close artsat regime
-# needs drag/oblateness we do not model.
+# The validated targets. Earth has a separate, experimental optical start.
+# ASSIST includes Earth's zonal harmonics. Drag and maneuvers are outside this model.
 GIANTS = ("jupiter", "saturn", "uranus", "neptune")
 
 _ALIASES = {
@@ -327,6 +327,8 @@ def report(fit, planet):
     sig = planetocentric_sigmas(fit, key)
     au_km = 1.495978707e8
     lines = []
+    if key == "earth" and getattr(fit, "is_determined", True) is False:
+        return "Geocentric orbit undetermined. The arc does not constrain the state."
     lines.append(f"Planetocentric orbit  ({classify(elem)})")
     if _inside_earth(elem):
         return lines[0]

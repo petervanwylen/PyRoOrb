@@ -232,6 +232,9 @@ def fit_orbit(obs, obscodes, desig="object", meta=None, verbose=False, force=Fal
     # perturber); only the start differs, and the elements are
     # reported planetocentrically downstream (planetocentric.report). fit.center records the center.
     if center is not None:
+        from pyroorb import planetocentric
+        if planetocentric.resolve_planet(center) == "earth":
+            return _append_final_stage(centering.fit_earth(obs, obscodes, desig, meta, verbose, force))
         f = _finalize(centering.fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center))
         return centering.or_heliocentric(f, obs, obscodes, desig, meta, verbose)
     # FAST PATH: a well-observed, multi-opposition object already has a published MPC orbit
@@ -1260,6 +1263,9 @@ def _build_orbit(ctx, state, mask, result, history):
                                            ctx["times_tdb"], nongrav=ng) if ng is not None
              else backend.helio_positions_batch(ctx["fit_base"], ctx["epoch_tdb"], state,
                                                 ctx["times_tdb"]))
+    if ctx.get("center") == "earth":
+        from pyroorb.earthfit import check_positions
+        check_positions(state, ctx["epoch_tdb"], helio[mask], ctx["times_tdb"][mask])
     Robs_arr = np.array(ctx["Robs"])
     r_helio = np.linalg.norm(helio, axis=1)
     delta = np.linalg.norm(helio - Robs_arr, axis=1)
@@ -5785,7 +5791,9 @@ class FittedOrbit:
         An orbit about a planet that the arc does not measure (``center_held``) is not
         determined: it is held near the planet, and is one orbit that fits.
         """
-        key = (np.asarray(self._state, float).tobytes(), np.asarray(self._mask).tobytes())
+        # A successful ordinary fallback can be re-centred without changing its state.
+        key = (np.asarray(self._state, float).tobytes(), np.asarray(self._mask).tobytes(),
+               getattr(self, "center", None))
         cached = getattr(self, "_determinacy_memo", None)
         if cached is None or cached[0] != key:
             from pyroorb import constraint

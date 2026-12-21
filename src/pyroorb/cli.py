@@ -1098,7 +1098,7 @@ def main():
         args.remove("--linkage")
     # --center <planet>: the "told-the-center" planetocentric path. The object
     # is asserted to orbit this planet (e.g. a Saturn satellite); seed + report the orbit about
-    # it instead of heliocentrically. Validated for the giant planets. Opt-in, post-fit report.
+    # it. Earth uses a geocentric optical start. Only the giant planets are validated.
     center = _opt(args, "--center")
     if center is not None:
         import pyroorb.planetocentric as _pc

@@ -46,18 +46,27 @@ def fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center):
     """The 'told-the-center' fit: search for the orbit about the planet (satfit.search), then the
     same drop/reclaim rounds as every seeded path. The heliocentric n-body model is unchanged.
     On an arc too short to tell the distance from the planet the orbit stays held to it
-    (satfit.hold; ``fit.center_held``)."""
+    (satfit.hold; ``fit.center_held``). Earth instead uses an unheld geocentric
+    Gauss start, or returns None when no trial fits the arc."""
     import pyroorb.fit_object as fo
     import pyroorb.planetocentric as _pc
     from pyroorb import satfit
     planet = _pc.resolve_planet(center)
     _ts = time.perf_counter()
     geom = fo._observer_geometry(obs, obscodes)
-    (ev, ctx), state, mask = satfit.fit(lambda t0: fo._build_evaluator_at(geom, obs, t0), planet,
-                                        geom["times_tdb"])
+    if planet == "earth":
+        from pyroorb import earthfit
+        start = earthfit.search(geom, obs)
+        if start is None:
+            return None
+    else:
+        start = satfit.fit(lambda t0: fo._build_evaluator_at(geom, obs, t0), planet,
+                           geom["times_tdb"])
+    (ev, ctx), state, mask = start
     epoch_tdb = ctx["epoch_tdb"]
     _stadd("iod", _ts)                                  # accounted under the seed/IOD stage
-    satfit.hold(ev, planet, state, mask)
+    if planet != "earth":
+        satfit.hold(ev, planet, state, mask)
     state, result = ev.fit(state, mask)
     history = [fo._hsnap({"stage": "planet-seed", "n_obs": int(mask.sum()),
                           "rms": ev.rms_arcsec(state, mask), "score": ev.rms_norm(state, mask)},
@@ -71,6 +80,38 @@ def fit_from_planet_seed(obs, obscodes, desig, meta, verbose, center):
                  if ev.prior is not None else ""))
     ctx.update(desig=desig, meta=meta, seed_d=0.0, method="planet:" + planet, center=planet)
     return fo._build_orbit(ctx, state, mask, result, history)
+
+
+def fit_earth(obs, obscodes, desig, meta, verbose, force):
+    """Earth has no planet-distance prior. Preserve the ordinary optical route
+    for arcs with weak curvature or no usable triplet."""
+    import pyroorb.fit_object as fo
+
+    minimum = max(4, AUTO_CENTER_MIN_FRAC * len(obs))
+
+    def usable(f):
+        return (f is not None and f.converged and f.n_observations() >= minimum
+                and f.rms_residual() < AUTO_CENTER_MAX_SAT_RMS)
+
+    if len(obs) < 4:
+        raise ValueError("an Earth orbit needs at least four optical observations")
+    try:
+        f = fit_from_planet_seed(obs, obscodes, desig, meta, verbose, "earth")
+        if usable(f):
+            return f
+    except (ValueError, ArithmeticError, RuntimeError) as ex:
+        if verbose:
+            print(f"Earth start failed: {ex}")
+    f = fo.fit_orbit(obs, obscodes, desig=desig, meta=meta, verbose=verbose, force=force,
+                     auto_nongrav=False, auto_center=False)
+    if not usable(f):
+        raise ValueError("no reliable Earth solution on this arc")
+    from pyroorb.earthfit import check_positions
+    ctx = f._ctx
+    times = ctx["times_tdb"][f.is_included()]
+    xyz = ctx["backend"].helio_positions_batch(ctx["fit_base"], f.epoch_tdb, f.state()[:6], times)
+    check_positions(f.state(), f.epoch_tdb, xyz, times)
+    return set_center(f, "earth")
 
 
 def or_heliocentric(f, obs, obscodes, desig, meta, verbose):

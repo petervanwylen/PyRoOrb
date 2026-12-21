@@ -477,6 +477,11 @@ fixture's fit; re-baseline with `tests/update_goldens.py --write`, add objects w
   `fit.center_held`; unheld, one Saturn night solved 7 au away), and the page says so.
   It is shown, but never reported as determined: `fit.determinacy()` and the MPC document's orbit
   block ask `constraint.determinacy`, the page and the exports `constraint.assess`.
+- **Earth is explicit** (`earthfit.py`, `center="earth"`, `--center earth` or the web menu).
+  A giant-planet distance seed at Earth can converge inside the planet. Solve the ranges
+  from optical triplets in the geocentric frame, with no planet-distance prior. Feed
+  the seed into the usual heliocentric evaluator. Check radii on the used observations
+  and fit epoch, and scale the covariance to Earth. No atmospheric drag or maneuvers.
 - **The center lives in the fit's ctx** (`centering.set_center`), so every orbit rebuilt from it
   keeps it; as an attribute alone it was lost at the first web Full step. The user's choice is
   `meta["center_request"]`. The page's heliocentric / planet-centric switch drives the elements,

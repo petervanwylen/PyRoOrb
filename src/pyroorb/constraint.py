@@ -172,6 +172,8 @@ def assess(fit, n_mc=300, rng_seed=0):
     source = getattr(fit, "optin_source", None)
     if source is not None:
         fit = source
+    if getattr(fit, "center", None) == "earth":
+        return _cov_assess(fit)
     # An orbit searched for about a planet (satfit) has its distance from that planet: held
     # there when the arc could not give it (the page says so, center_held), measured otherwise.
     # The single-tracklet range profile asks over which distances from the SUN the arc fits.
@@ -307,17 +309,24 @@ def _cov_assess(fit):
     A degenerate state/covariance (non-finite, zero scale) is itself a banner. The honest
     bound-vs-unbound fraction (energy sign over the covariance cloud) is a second physical
     trigger the scale eigenvalue can miss right at e=1."""
+    earth = getattr(fit, "center", None) == "earth"
     try:
         state = np.asarray(fit.state(), float)
         cov = np.asarray(fit.covariance_matrix("state"), float)
+        if earth:
+            # Uncertainty comparable to a satellite's distance can be tiny on a 1 au scale.
+            # Take the Cartesian marginal also when an acceleration was fitted.
+            from pyroorb.planetocentric import planet_helio_state
+            state = state[:6] - planet_helio_state("earth", fit.epoch_tdb)
+            cov = cov[:6, :6]
     except Exception:
-        return None
+        return _banner(fit, "cov") if earth else None
     if state.shape != (6,) or cov.shape != (6, 6):
-        return None                               # nongrav-augmented (7-state) or no covariance
+        return _banner(fit, "cov") if earth else None
     if not (np.all(np.isfinite(state)) and np.all(np.isfinite(cov))):
         return _banner(fit, "cov")            # degenerate fit -> the numbers aren't real
 
-    L = float(np.linalg.norm(state[:3]))      # heliocentric distance scale (au)
+    L = float(np.linalg.norm(state[:3]))      # distance scale (au)
     V = float(np.linalg.norm(state[3:]))      # speed scale (au/day)
     if not (L > 0 and V > 0):
         return _banner(fit, "cov")
@@ -331,6 +340,11 @@ def _cov_assess(fit):
         return _banner(fit, "cov")
     s_max = math.sqrt(max(float(lam[-1]), 0.0))
     scale_free = s_max >= S_UNCONSTR
+
+    if earth:
+        # fit.bound_fraction() tests escape from the Sun. Geocentric energy is
+        # reported separately and does not establish permanent capture.
+        return _banner(fit, "cov", s_max=s_max) if scale_free else None
 
     # The bound-fraction is a 300-clone covariance draw; it only ever ADDS the e~=1 trigger the
     # scale eigenvalue can miss, so it is skipped once the scale is already known to be free.

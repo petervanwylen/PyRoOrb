@@ -268,8 +268,10 @@ def fit_orbit(observations, designation=None, *, obscodes=None, nongrav="auto",
         ``"srp"`` / ``"srp2"`` / ``"srp3"`` (radiation pressure, 1/r^2). A forced model is
         fitted on the gravity fit's observation set and then re-joined with any radar.
     center : str, optional
-        Fit a planetary satellite around this planet (e.g. ``"Jupiter"``) rather than the
-        Sun. Implies ``nongrav="none"`` unless told otherwise.
+        Fit a satellite around a planet, for example ``"Jupiter"``. The experimental
+        ``"Earth"`` option requires at least four optical observations. It tries
+        geocentric Gauss starts before an ordinary optical fallback. The initial
+        orbit is gravity-only. Use :func:`refit` for a subsequent SRP fit.
     detect_satellite : bool, default True
         When ``center`` is not given, test whether the object is a satellite of a giant planet
         and refit it planetocentrically if so (``fit.center`` then names the planet).

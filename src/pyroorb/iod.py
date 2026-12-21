@@ -104,10 +104,11 @@ LINK_DIST_FINE = 1.05           # then a fine step refines one coarse cell aroun
                                 # rare distant-anchor objects that already fit don't slow down.
 
 
-def gauss_iod(times_jd, rhohats, Rs):
-    """Gauss's method of preliminary orbit determination (Curtis Alg. 5.5,
-    heliocentric): three angles-only observations -> heliocentric state (r, v) at
-    the middle epoch. Standard textbook celestial mechanics, not from find_orb."""
+def gauss_iod(times_jd, rhohats, Rs, *, mu=MU_SUN):
+    """Gauss's method of preliminary orbit determination (Curtis Alg. 5.5).
+    Use observer positions relative to the central body and its GM in au^3/day^2.
+    Return the state (r, v) relative to that body at the middle epoch.
+    Standard textbook celestial mechanics, not from find_orb."""
     t1, t2, t3 = times_jd
     tau1, tau3 = t1 - t2, t3 - t2
     tau = t3 - t1
@@ -124,25 +125,25 @@ def gauss_iod(times_jd, rhohats, Rs):
     E = np.dot(R2, L2)
     R2sq = np.dot(R2, R2)
     a = -(A**2 + 2*A*E + R2sq)
-    b = -2*MU_SUN*B*(A + E)
-    c = -(MU_SUN**2)*(B**2)
+    b = -2*mu*B*(A + E)
+    c = -(mu**2)*(B**2)
     roots = np.roots([1, 0, a, 0, 0, b, 0, 0, c])
     r2 = max([x.real for x in roots if abs(x.imag) < 1e-9 and x.real > 0])
-    num1 = 6*(D[2,0]*tau1/tau3 + D[1,0]*tau/tau3)*r2**3 + MU_SUN*D[2,0]*(tau**2 - tau1**2)*tau1/tau3
-    den1 = 6*r2**3 + MU_SUN*(tau**2 - tau3**2)
+    num1 = 6*(D[2,0]*tau1/tau3 + D[1,0]*tau/tau3)*r2**3 + mu*D[2,0]*(tau**2 - tau1**2)*tau1/tau3
+    den1 = 6*r2**3 + mu*(tau**2 - tau3**2)
     rho1 = (1/D0)*(num1/den1 - D[0,0])
-    rho2 = A + MU_SUN*B/r2**3
-    num3 = 6*(D[0,2]*tau3/tau1 - D[1,2]*tau/tau1)*r2**3 + MU_SUN*D[0,2]*(tau**2 - tau3**2)*tau3/tau1
-    den3 = 6*r2**3 + MU_SUN*(tau**2 - tau1**2)
+    rho2 = A + mu*B/r2**3
+    num3 = 6*(D[0,2]*tau3/tau1 - D[1,2]*tau/tau1)*r2**3 + mu*D[0,2]*(tau**2 - tau3**2)*tau3/tau1
+    den3 = 6*r2**3 + mu*(tau**2 - tau1**2)
     rho3 = (1/D0)*(num3/den3 - D[2,2])
     r1v = R1 + rho1*L1
     r2v = R2 + rho2*L2
     r3v = R3 + rho3*L3
     # Lagrange f,g (first order) to get velocity at t2
-    f1 = 1 - 0.5*MU_SUN/r2**3*tau1**2
-    f3 = 1 - 0.5*MU_SUN/r2**3*tau3**2
-    g1 = tau1 - (1/6)*MU_SUN/r2**3*tau1**3
-    g3 = tau3 - (1/6)*MU_SUN/r2**3*tau3**3
+    f1 = 1 - 0.5*mu/r2**3*tau1**2
+    f3 = 1 - 0.5*mu/r2**3*tau3**2
+    g1 = tau1 - (1/6)*mu/r2**3*tau1**3
+    g3 = tau3 - (1/6)*mu/r2**3*tau3**3
     v2 = (-f3*r1v + f1*r3v) / (f1*g3 - f3*g1)
     return r2v, v2
 
