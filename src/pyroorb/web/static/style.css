@@ -72,7 +72,10 @@ input[type=text]:focus, .ephem-form input:focus, #pasteText:focus, #exportResult
 .elem-hd .sattoggle:not([hidden]) { flex: 0 0 100%; margin: 3px 0 0; justify-content: center; }
 .centerctl { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 12px;
   color: var(--muted); }
-.centerctl[hidden] { display: none; }
+.centerctl[hidden], .epochctl[hidden] { display: none; }
+.centerctl select { color-scheme: dark; }
+.dlg-ft .centerctl { margin: 0; white-space: nowrap; }
+#earthIncludeAll { margin-bottom: 5px; }
 .centernote { margin: 2px 0 6px; font-size: 12px; color: var(--warn); }
 .framelbl { text-transform: none; letter-spacing: normal; font-weight: 400;
   color: var(--muted); opacity: .7; align-self: center; }
@@ -596,7 +599,7 @@ table.obs tr.gapabove td { border-top: 1px solid #545d68; }
 .ngcopybtn.done { color: var(--good); border-color: var(--good); }
 .ngrow { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
 .ngrowlbl { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
-.ngselect { text-transform: none; letter-spacing: 0; font-size: 11px; max-width: 64%;
+.centerctl select, .ngselect { text-transform: none; letter-spacing: 0; font-size: 11px; max-width: 64%;
   background: var(--bg); color: var(--fg); border: 1px solid var(--border);
   border-radius: 5px; padding: 2px 4px; cursor: pointer; }
 .ngselect:disabled { opacity: .5; cursor: default; }

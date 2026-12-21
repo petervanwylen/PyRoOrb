@@ -128,17 +128,20 @@
       </div>
       <div class="bd">
         <label id="centerCtl" class="centerctl" hidden
-               title="What the object orbits. Automatic: a satellite's designation, or its position, decides. Choosing a planet searches for an orbit about it and, on an arc too short to tell, holds the object there. Fits the observations again with fresh outlier rejection, so your on/off changes are dropped.">
+               title="What the object orbits. Automatic: a satellite's designation, or its position, decides. Earth starts from topocentric directions. Short arcs at giant planets may be held near the planet. Fits the observations again with fresh outlier rejection, so your on/off changes are dropped.">
           orbit about
           <select id="centerSelect">
             <option value="auto">automatic</option>
             <option value="sun">the Sun</option>
+            <option value="earth">Earth</option>
             <option value="jupiter">Jupiter</option>
             <option value="saturn">Saturn</option>
             <option value="uranus">Uranus</option>
             <option value="neptune">Neptune</option>
           </select>
         </label>
+        <button id="earthIncludeAll" hidden
+                title="Edit the inclusion mask only. Apply a step or change the force model to fit all the observations.">Include all observations</button>
         <div id="centerNote" class="centernote" hidden></div>
         <div id="constraintBanner" class="constraint-warn" hidden></div>
         <table class="kv"><tbody id="elemBody"></tbody></table>
@@ -336,6 +339,7 @@
       placeholder="Paste MPC 80-column lines or an ADES file here…"></textarea>
     <div class="dlg-ft">
       <div class="spacer"></div>
+      <label class="centerctl">New fit about <select id="pasteCenter"></select></label>
       <button id="pasteCancel">Cancel</button>
       <button id="pasteAdd" title="Merge these observations into the open fit and re-fit the combined arc" hidden>Add to current fit</button>
       <button class="primary" id="pasteFit">Fit pasted</button>

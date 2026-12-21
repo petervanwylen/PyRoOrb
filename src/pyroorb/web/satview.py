@@ -14,7 +14,7 @@ _LOCK = threading.Lock()
 
 
 def track(fit, jd):
-    """The path about ``fit.center`` (ecliptic J2000, au), one point a day within
+    """The path about ``fit.center`` (ecliptic J2000, au), daily for giant planets within
     TRACK_HALF_DAYS of ``jd``. Integrated, not a conic: the Sun moves an irregular satellite
     degrees off its osculating ellipse within a revolution or two."""
     from pyroorb import force_assist
@@ -25,15 +25,28 @@ def track(fit, jd):
         raise ValueError("this orbit is not about a planet")
     if not (math.isfinite(jd) and abs(jd - fit.epoch_tdb) <= TRACK_MAX_YEARS * 365.25):
         raise ValueError("date out of range")
-    times = jd + np.arange(-TRACK_HALF_DAYS, TRACK_HALF_DAYS + 1.0)
-    state = np.asarray(fit.state(), float)[:6]
-    st = force_assist.helio_states_multi(fit.epoch_tdb, [state], times, asteroids=False,
-                                         epsilon=force_assist.IAS15_EPSILON)[:, 0]
+    if center == "earth":
+        # Daily samples alias a one-day orbit to a stationary dot. Resolve a
+        # revolution either side of the requested date, including any fitted SRP.
+        from pyroorb import planetocentric, products
+        elem = planetocentric.planetocentric_elements(fit.state(), fit.epoch_tdb, center)
+        days = min(30., elem["P"] * 365.25) if elem["bound"] else 1.
+        if abs(jd - fit.epoch_tdb) > max(30., 100 * days):
+            raise ValueError("date too far from the geocentric fit")
+        step = days / 360
+        times = jd + np.arange(-360, 361) * step
+        st = products.states(fit, times)
+    else:
+        step = 1.
+        times = jd + np.arange(-TRACK_HALF_DAYS, TRACK_HALF_DAYS + 1.0)
+        state = np.asarray(fit.state(), float)[:6]
+        st = force_assist.helio_states_multi(fit.epoch_tdb, [state], times, asteroids=False,
+                                             epsilon=force_assist.IAS15_EPSILON)[:, 0]
     rel = (st - np.asarray(body_states(center, times), float))[:, :3] @ _eq_to_ecl_6x6()[:3, :3].T
     if not np.isfinite(rel).all():
         raise ValueError("the path could not be integrated to that date")
     return {"ok": True, "center": center, "jd": jd, "t0": float(times[0]),
-            "path": [[round(float(x), 6) for x in p] for p in rel]}
+            "step": step, "path": np.round(rel, 11 if center == "earth" else 6).tolist()}
 
 
 def moons(planet):

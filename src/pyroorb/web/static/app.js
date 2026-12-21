@@ -1557,12 +1557,13 @@ function render(p) {
 
 function renderStatus(p) {
   const s = p.summary;
-  const good = s.rms_residual < 0.6 && s.n_obs >= Math.max(6, s.n_obs_total * 0.55);
+  const good = s.rms_residual < 0.6 && s.n_obs >= Math.max(6, s.n_obs_total * 0.55)
+    && !(p.planetocentric?.center === "earth" && p.orbit_suppressed);
   const link = good ? '<span class="chip ok">ok</span>' : '<span class="chip suspect">suspect</span>';
   const pha = p.physical.pha ? '<span class="chip pha">PHA</span>' : "";
   // Natural-satellite badge: the object orbits a giant planet (auto-detected or --center'd).
   const sp = p.planetocentric;
-  const sat = sp
+  const sat = sp && sp.class
     ? `<span class="chip sat" title="${p.center_request === sp.center ? "Set to orbit this planet" : "A natural satellite"} — its orbit about ${sp.center_label} is shown in the Orbital elements panel (toggle heliocentric ⇄ ${sp.center_label}-centric).">${sp.class}</span>`
     : "";
   // Prefer the published "(279) Thule" number+name form (several bodies -> show all);
@@ -1630,7 +1631,7 @@ function renderElements(p) {
       `<button class="segbtn ${elemView === "helio" ? "active" : ""}" data-ev="helio" ` +
       `title="Osculating heliocentric elements (the satellite's Sun-relative orbit)">heliocentric</button>` +
       `<button class="segbtn ${elemView === "planeto" ? "active" : ""}" data-ev="planeto" ` +
-      `title="Osculating elements about ${sat.center_label} — the satellite's real orbit">${sat.center_label}-centric</button>`;
+      `title="Osculating elements about ${sat.center_label}">${sat.center === "earth" ? "geocentric" : sat.center_label + "-centric"}</button>`;
     tog.querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         elemView = b.dataset.ev; renderElements(CURRENT);
@@ -1643,11 +1644,10 @@ function renderElements(p) {
   const usingSat = sat && elemView === "planeto";
   const rows = usingSat ? sat.elements : p.elements;
   $("frameLbl").textContent = usingSat ? `· ${sat.frame}` : "";
-  // Editable osculating epoch: only for the heliocentric interactive session (the planetocentric
-  // re-anchor isn't wired) -- hide it in the satellite view.
+  // Earth uses the same epoch for the integrated state and its geocentric elements.
   const ep = p.epoch || {};
   const ctl = $("epochCtl");
-  if (p.session && ep.iso && !usingSat) {
+  if (p.session && ep.iso && (!usingSat || sat.center === "earth")) {
     $("elemEpoch").value = ep.iso.slice(0, 10);
     ctl.hidden = false;
   } else {
@@ -1657,6 +1657,15 @@ function renderElements(p) {
   // at all (orbitsuppress.js; the server has already blanked them). Null = ordinary fit.
   const suppressed = window.suppressedElementRows ? window.suppressedElementRows(p, rows) : null;
   $("elemBody").innerHTML = suppressed !== null ? suppressed : rows.map((e) => {
+    // A micro-au step in the normal display rounds away almost 150 km.
+    // Keep the API, plot and export inputs in their native units.
+    const distance = ["a", "q", "Q"].includes(e.name);
+    const km = usingSat && sat.center === "earth" && distance;
+    if (km || (usingSat && sat.center === "earth" && e.name === "P")) {
+      const factor = km ? 149597870.7 : 365.25;
+      e = { ...e, unit: km ? "km" : "d", value: e.value == null ? null : e.value * factor,
+            sigma: e.sigma == null ? null : e.sigma * factor };
+    }
     const sym = ELEM_SYM[e.name] || e.name;
     const u = e.unit ? ` ${e.unit}` : "";
     const sig = e.sigma !== null ? `± ${e.sigma < 1e-3 ? e.sigma.toExponential(1) : fmt(e.sigma, 4)}` : "";
@@ -1665,7 +1674,7 @@ function renderElements(p) {
     // Tp is a date: shown as one (YYYY-MM-DD.ddd TDB), its JD only in the hover title.
     const isTp = e.name === "Tp" && typeof e.value === "number" && isFinite(e.value);
     const tpTitle = isTp ? ` title="JD ${e.value.toFixed(5)} TDB"` : "";
-    const val = isTp ? tpDateText(e.value, 3) : `${fmt(e.value, 6)}${u}`;
+    const val = isTp ? tpDateText(e.value, 3) : `${fmt(e.value, km ? 2 : 6)}${u}`;
     return `<tr><td class="k" title="${e.label}">${sym}</td>` +
       `<td class="v"${tpTitle}>${val}</td><td class="s"${sigTitle}>${sig}</td></tr>`;
   }).join("");
@@ -1890,6 +1899,9 @@ function renderObs(p) {
   }
   paneStateShow("obsBanner", !!stageView);
   // live edit state (final view only): is the working set different from the fit?
+  const includeAll = $("earthIncludeAll");
+  includeAll.hidden = stageView || p.planetocentric?.center !== "earth"
+    || !workingMask || !workingMask.includes(false);
   const stale = !stageView && workingMask &&
     p.residuals.some((r) => workingMask[r.i] !== r.included);
   for (const id of ["fullStepBtn", "multiStepBtn"]) {
@@ -2359,14 +2371,17 @@ class Orbit3D extends OrthoView {
   }
 
   // --- time scrubber + fullscreen wiring ---
-  // The slider is a ±2yr window CENTRED on an anchor date; the calendar box shows
+  // The slider spans ±2 years (one period for Earth) about the anchor. The calendar shows
   // the current date, and the Fit-epoch/Now buttons light up when selected.
   // Buttons / date-pick recentre the window (slider back to middle); dragging the
   // slider moves within the window without moving the anchor.
   _wireControls() {
     this.slider = $("tSlider"); this.dateIn = $("tDate");
     this.slider.addEventListener("input", () => {
-      this.jd = this.anchorJd + ((this.slider.value - 500) / 500) * SCRUB_HALF;
+      const half = this.sat?.s.center === "earth"
+        ? (this.sat.s.bound ? Math.min(30, 360 / (this.sat.o.n_deg_per_day || 360)) : 1)
+        : SCRUB_HALF;
+      this.jd = this.anchorJd + ((this.slider.value - 500) / 500) * half;
       this._refresh();
     });
     this.dateIn.addEventListener("change", () => {
@@ -3231,6 +3246,11 @@ $("obsBanner").addEventListener("click", (e) => {
   }
 });
 // click an obs row -> toggle include/exclude (final view only; not during replay)
+$("earthIncludeAll").addEventListener("click", () => {
+  if (viewStage !== null || !workingMask) return;
+  workingMask.fill(true);
+  renderObs(CURRENT);
+});
 $("obsScroll").addEventListener("click", (e) => {
   if (viewStage !== null || !CURRENT || !workingMask) return;
   const tr = e.target.closest("tr[data-i]");
@@ -3620,6 +3640,7 @@ function _canAddToFit() {
                         CURRENT.restore || CURRENT.refit));
 }
 $("pasteBtn").addEventListener("click", () => {
+  $("pasteCenter").value = "auto";
   _setHidden($("pasteAdd"), _canAddToFit());
   _setHidden($("pasteOverlay"), true); $("pasteText").focus();
 });
@@ -3721,7 +3742,11 @@ $("itfTraceBtn").addEventListener("click", () => {
 $("pasteOverlay").addEventListener("click", (e) => {
   if (e.target === $("pasteOverlay")) _setHidden($("pasteOverlay"), false);
 });
-$("pasteFit").addEventListener("click", () => runPaste("/api/fit_text", $("pasteFit"), "fitting pasted observations…"));
+$("pasteFit").addEventListener("click", () => {
+  const c = $("pasteCenter").value;
+  const url = c && c !== "auto" ? "/api/fit_text?center=" + encodeURIComponent(c) : "/api/fit_text";
+  runPaste(url, $("pasteFit"), "fitting pasted observations…");
+});
 $("pasteAdd").addEventListener("click", async () => {
   // No session and no pasted-fit key: claim one first (restore token, or a
   // fresh fit for a disk-cache hit), exactly as the step/model controls do.

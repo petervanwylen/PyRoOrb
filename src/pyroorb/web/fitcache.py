@@ -38,6 +38,9 @@ def put(fit, key=None):
     the object designation + epoch so re-exporting the same object hits the cache."""
     if key is None:
         seed = f"{getattr(fit, 'designation', '?')}|{getattr(fit, 'epoch_tdb', '?')}"
+        if getattr(fit, "center", None) == "earth":
+            # The ordinary fallback can have exactly the same epoch as the Sun fit.
+            seed += "|earth"
         key = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
     _CACHE[key] = fit
     _STORED[key] = time.time()

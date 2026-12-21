@@ -76,7 +76,7 @@ def paste_meta(obs, fmt):
     }, present
 
 
-def fit_pasted(text, obscodes, force=False):
+def fit_pasted(text, obscodes, force=False, center="auto"):
     """Parse a pasted obs blob and fit it. Returns the same payload shape as
     ``engine_api.run_fit`` (plus a ``fit_key`` the export endpoints can reuse), or
     an ``{ok: False, error}`` dict the front end shows."""
@@ -96,6 +96,15 @@ def fit_pasted(text, obscodes, force=False):
     meta, present = paste_meta(obs, fmt)
     if radar_rows:                                # blob-carried radar -> fit_orbit folds it in (CLI parity)
         meta["radar"] = radar_rows
+    if center not in engine_api.CENTERS:
+        return {"ok": False, "error": "unknown orbit center"}
+    if center != "auto":
+        meta["center_request"] = center
+        payload = engine_api.fit_obs_list(obs, meta, obscodes, force=force, meta_extra={
+            "format": fmt, "n_input_designations": len(present), "source": "pasted"})
+        if payload.get("ok"):
+            payload["fit_key"] = fitcache.put(engine_api._SESSIONS[payload["session"]]["fit"])
+        return payload
     try:
         arc_extend.SNAPSHOTS = True               # so the fit-history replay works on pasted objects too
         fit = fo.fit_orbit(obs, obscodes, desig=meta["designation"], meta=meta,

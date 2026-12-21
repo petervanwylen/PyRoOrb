@@ -3,8 +3,8 @@
 // exports. Both follow the Orbital elements panel's heliocentric / planet-centric switch
 // (app.js elemView), so the picture, the elements and an export are one orbit.
 //
-// The scene: the satellite's integrated path (GET /api/sat_track, one point a day, two years
-// each side of the slider's middle date; the osculating ellipse until it arrives), the planet's
+// The scene: the integrated path (GET /api/sat_track, daily at giant planets and
+// subdaily at Earth, with the osculating ellipse until it arrives), the planet's
 // other known irregular moons as faint orbits (GET /api/moons), the Hill sphere and the
 // direction to the Sun. Loaded after app.js and orbitfan.js.
 (function () {
@@ -68,9 +68,9 @@
   }
 
   // ---- scene ----
-  const inTrack = (t, jd) => !!t && jd >= t.t0 && jd <= t.t0 + t.path.length - 1;
+  const inTrack = (t, jd) => !!t && jd >= t.t0 && jd <= t.t0 + (t.path.length - 1) * (t.step || 1);
   function trackAt(t, jd) {
-    const x = jd - t.t0, k = Math.min(Math.floor(x), t.path.length - 2), f = x - k;
+    const x = (jd - t.t0) / (t.step || 1), k = Math.min(Math.floor(x), t.path.length - 2), f = x - k;
     return t.path[k].map((c, j) => c + (t.path[k + 1][j] - c) * f);
   }
 
@@ -87,8 +87,12 @@
       if (!v.sat) { v.helioSpan = v.span; v.helioZoom = v.zoom; v.zoom = 1; }
       v.sat = { s, o, track: null, wanted: null };
       const reach = s.bound && o.Q ? o.Q : s.range_au * 1.5;
-      v.span = Math.max(reach, 0.002) * 1.2;
-      loadMoons(s.center);
+      if (s.center === "earth") {
+        v.span = Math.min(reach, 3 * s.range_au) * 1.2;
+      } else {
+        v.span = Math.max(reach, 0.002) * 1.2;
+        loadMoons(s.center);
+      }
       loadTrack(v);
     } else if (v.sat) {
       v.sat = null; v.span = v.helioSpan; v.zoom = v.helioZoom;
@@ -133,8 +137,9 @@
     // the revolution around the chosen date bright, the rest of the path faint
     let path = o.path, closed = o.closed, pos = objPosAt(o, v.jd);
     if (inTrack(track, v.jd)) {
-      const half = s.bound && o.n_deg_per_day ? 180 / o.n_deg_per_day : track.path.length;
-      const k = Math.round(v.jd - track.t0);
+      const step = track.step || 1;
+      const half = s.bound && o.n_deg_per_day ? 180 / (o.n_deg_per_day * step) : track.path.length;
+      const k = Math.round((v.jd - track.t0) / step);
       ctx.strokeStyle = ORBIT_COLOR; ctx.globalAlpha = 0.25; stroke(track.path); ctx.globalAlpha = 1;
       path = track.path.slice(Math.max(0, Math.floor(k - half)), Math.ceil(k + half) + 1);
       closed = false;

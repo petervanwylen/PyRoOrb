@@ -12,6 +12,7 @@ import pyroorb
 from pyroorb import constraint, earthfit, planetocentric as pc
 from pyroorb.obs_sources import load_obscodes, observer_positions_batch
 from pyroorb.products import AU_KM
+from pyroorb.web import engine_api, fitcache, heldobs, loader, satview
 
 fa = pytest.importorskip("pyroorb.force_assist")
 needs_de440 = pytest.mark.skipif(not Path(fa.PLANETS_PATH).exists(), reason="needs DE440")
@@ -59,6 +60,15 @@ def test_inside_earth_at_a_measurement_or_epoch(monkeypatch):
         earthfit.check_positions(here, EPOCH, points, [EPOCH, EPOCH + .1])
 
 
+def test_center_separates_exports_and_has_no_minor_planet_linkage():
+    obj = SimpleNamespace(designation="SunOrEarth", epoch_tdb=EPOCH, center=None)
+    key = fitcache.put(obj)
+    other = SimpleNamespace(**{**vars(obj), "center": "earth"})
+    assert fitcache.put(other) != key
+    assert fitcache.get(key) is obj
+    assert engine_api._linkage_block({"fit": other}) is None
+
+
 def test_scale_is_geocentric_also_with_a_seventh_parameter(monkeypatch):
     earth = np.array([1., 0., 0., 0., .017, 0.])
     monkeypatch.setattr(pc, "planet_helio_state", lambda *a: earth)
@@ -87,3 +97,30 @@ def test_earth_start_predicts_unused_directions(radius):
     truth = np.array([(o["ra_deg"], o["dec_deg"]) for o in obs[-4:]])
     errors = angular_separation(*np.radians(sky).T, *np.radians(truth).T)
     assert np.max(np.degrees(errors)) * 3600 < 3.
+    t = satview.track(f, f.epoch_tdb)
+    assert 0 < t["step"] < 0.1
+    actual = np.linalg.norm(t["path"][len(t["path"]) // 2]) * AU_KM
+    assert abs(actual - radius) < 100.
+
+
+@needs_de440
+def test_paste_center_and_session_replay(monkeypatch):
+    obs, codes = _observe(42000.)
+    monkeypatch.setattr(loader, "_parse", lambda *a, **kw: (obs, "OBS80"))
+    monkeypatch.setattr(engine_api, "_obscodes", lambda: codes)
+    with pytest.raises(ValueError, match="four optical"):
+        pyroorb.fit_orbit(obs[:3], obscodes=codes, center="earth")
+    assert not loader.fit_pasted("test", codes, center="bad")["ok"]
+    p = loader.fit_pasted("test", codes, center="earth")
+    assert p["ok"] and p["center_request"] == "earth"
+    q = engine_api.set_center(p["session"], "earth")
+    assert q["ok"] and q["planetocentric"]["center"] == "earth"
+    assert "geocentre" in q["planetocentric"]["frame"]
+    moved = engine_api.set_epoch(q["session"], EPOCH + 0.1)
+    assert moved["ok"] and moved["planetocentric"]["center"] == "earth"
+    step = engine_api.full_step(q["session"], [True] * len(obs))
+    assert step["ok"] and step["center_request"] == "earth"
+    snap = heldobs.snapshot(session=q["session"])
+    assert snap["center"] == "earth"
+    restored = heldobs.fit_held(snap, codes)
+    assert restored["ok"] and restored["center_request"] == "earth"

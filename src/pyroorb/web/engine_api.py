@@ -419,11 +419,11 @@ def _stage_snapshots(fit):
 
 
 #: What an orbit can be asked to be about (set_center; the page's "orbit about" menu).
-CENTERS = ("auto", "sun", "jupiter", "saturn", "uranus", "neptune")
+CENTERS = ("auto", "sun", "earth", "jupiter", "saturn", "uranus", "neptune")
 
 
 def _planetocentric_block(fit):
-    """When the object is a natural satellite (``fit.center`` set -- by ``--center`` or by the
+    """When the orbit is about a planet (``fit.center`` set -- by ``--center`` or by the
     on-by-default auto-detect), the OSCULATING PLANETOCENTRIC orbit about its planet: element rows
     in the SAME shape as the heliocentric table (so the UI can swap between them), plus the
     satellite class + range. None for an ordinary heliocentric object. See planetocentric.py."""
@@ -769,6 +769,9 @@ def serialise_fit(fit):
             row["sigma"] = None
         if planetocentric:            # the same undetermined orbit, expressed about a planet
             planetocentric["orbit3d"] = None
+            if planetocentric["center"] == "earth":
+                planetocentric.update({"class": None, "range_au": None, "bound": None,
+                                       "hill_fraction": None})
             for row in planetocentric.get("elements", []):
                 row["range"] = None
                 row["value"] = None
@@ -1462,8 +1465,8 @@ def full_step(sid, mask_list, single=False):
 
 
 def set_center(sid, center):
-    """Fit the session's observations again about what the user chose: a giant planet (the orbit
-    is searched for there and, on an arc too short to tell, held there), "sun" (never a planet)
+    """Fit the session's observations again about what the user chose: Earth (geocentric start),
+    a giant planet (searched for there and, on a short arc, held there), "sun" (never a planet)
     or "auto" (the engine decides). A whole new fit with its own rejection, like Re-auto-solve:
     the observations a wrong center rejected say nothing about the right one."""
     s = _SESSIONS.get(sid)
@@ -2319,6 +2322,9 @@ def _ident_linkage_block(s):
 def _linkage_block(s):
     """The session's submittable linkage, from whichever way it arose: an ITF search's pending find
     or a multi-designation fit the user assembled. One shape, so the front end has one button."""
+    # A geocentric fit of several tracklets is not a minor-planet identification.
+    if getattr(s.get("fit"), "center", None) == "earth":
+        return None
     return _itf_pending_block(s) or _ident_linkage_block(s)
 
 

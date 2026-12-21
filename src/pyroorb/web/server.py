@@ -1212,7 +1212,8 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path == "/api/fit_text":
                     return self._send(200, engine_api.fitqueue.run_bounded(
                         lambda: loader.fit_pasted(
-                            text, engine_api._obscodes(), force=force),
+                            text, engine_api._obscodes(), force=force,
+                            center=(qs.get("center") or ["auto"])[0]),
                         _SYNC_FIT_DEADLINE, label="paste"))
                 return self._send(200, engine_api.fitqueue.run_bounded(
                     lambda: loader.add_to_fit(
