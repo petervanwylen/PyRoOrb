@@ -73,15 +73,37 @@ def is_validated(name):
     return resolve_planet(name) in GIANTS
 
 
+def search_gm(name):
+    """Original scale of satfit's trial grid, prior widths and candidate screen.
+
+    Using the Earth-only GM here moves the grid into a different minimum on some arcs.
+    The trial scale is separate from the force model and the reported elements.
+    """
+    return MU_SUN * PLANETS[resolve_planet(name)]
+
+
 def planet_gm(name):
     """Gravitational parameter GM of the planet (au^3/day^2), in MU_SUN units."""
-    return MU_SUN * PLANETS[resolve_planet(name)]
+    key = resolve_planet(name)
+    if key == "earth":
+        # planet_helio_state returns the geocentre. PLANETS uses the combined Earth-Moon
+        # mass for the eight-planet integrator, enough to bind a 1.003 escape-speed flyby.
+        # Earth alone, DE440 in km^3/s^2 (https://ssd.jpl.nasa.gov/astro_par.html).
+        from pyroorb.products import AU_KM, DAY_S
+        return 398600.435507 * DAY_S**2 / AU_KM**3
+    return search_gm(key)
+
+
+def center_label(name):
+    """Origin of the reported state and elements."""
+    key = resolve_planet(name)
+    return "geocentre" if key == "earth" else f"{key.capitalize()} system barycentre"
 
 
 def planet_helio_state(name, jd_tdb):
     """Heliocentric-EQUATORIAL (ICRS) state [x,y,z,vx,vy,vz] (au, au/day) of the planet's
-    system barycentre at ``jd_tdb``, from the DE440 ephemeris the fit integrates in (the same
-    source as the public body_states), so a planetocentric element or distance is measured
+    system barycentre (geocentre for Earth) at ``jd_tdb``, from the DE440 ephemeris the fit
+    integrates in (the same source as the public body_states), so an element or distance is measured
     against the planet the orbit was fitted with. astropy's built-in ephemeris, the previous
     source, puts Jupiter ~80,000 km from DE440: notebook 09 had to fetch its own Jupiter to get
     Ersa's elements within 700 km of JPL's. The built-in ephemeris remains the fallback when
@@ -223,7 +245,7 @@ def satellite_candidate(obs_ra, obs_dec, Robs, times_tdb, candidates=GIANTS, mar
 
 # --------------------------------------------------------------------------- reporting
 
-def planetocentric_elements(state_eq_helio, epoch_tdb, planet):
+def planetocentric_elements(state_eq_helio, epoch_tdb, planet, *, for_search=False):
     """Classical planetocentric elements (J2000 ecliptic) from a heliocentric-equatorial state.
 
     Reframes onto the planet (subtract its state) and uses the planet's GM. Returns a dict of the
@@ -232,7 +254,8 @@ def planetocentric_elements(state_eq_helio, epoch_tdb, planet):
     key = resolve_planet(planet)
     Rp = planet_helio_state(key, epoch_tdb)
     rel = np.asarray(state_eq_helio, float).ravel()[:6] - Rp
-    elem = element_vector(rel, epoch_tdb, mu=planet_gm(key))
+    mu = search_gm(key) if for_search else planet_gm(key)
+    elem = element_vector(rel, epoch_tdb, mu=mu)
     d = dict(zip(ELEM_NAMES, [float(x) for x in elem]))
     d["planet"] = key
     d["rel_state_eq"] = rel
@@ -276,8 +299,20 @@ def planetocentric_sigmas(fit, planet):
     return dict(zip(ELEM_NAMES, [float(x) for x in sig]))
 
 
+def _inside_earth(elem):
+    # Below even the polar radius. A real exterior flyby can have an Earth-crossing
+    # perigee, so check only the current radius.
+    from pyroorb.products import AU_KM
+    return elem["planet"] == "earth" and elem["planetocentric_range_au"] * AU_KM < 6356.
+
+
 def classify(elem):
     """A short satellite class string from a planetocentric element dict."""
+    if elem["planet"] == "earth":
+        if _inside_earth(elem):
+            return "invalid state inside Earth"
+        # Two-body energy alone cannot distinguish a temporary capture from a satellite.
+        return "negative geocentric energy" if elem["bound"] else "non-negative geocentric energy"
     planet = elem["planet"].capitalize()
     if not elem["bound"]:
         return f"unbound / hyperbolic pass of {planet} (not a captured satellite over this arc)"
@@ -293,13 +328,20 @@ def report(fit, planet):
     au_km = 1.495978707e8
     lines = []
     lines.append(f"Planetocentric orbit  ({classify(elem)})")
-    lines.append(f"  center           : {key.capitalize()} (system barycentre; frame J2000 ecliptic)")
+    if _inside_earth(elem):
+        return lines[0]
+    origin = "geocentre" if key == "earth" else "system barycentre"
+    lines.append(f"  center           : {key.capitalize()} ({origin}; frame J2000 ecliptic)")
     lines.append(f"  epoch (TDB)      : JD {fit.epoch_tdb:.5f}")
     rng = elem["planetocentric_range_au"]
-    lines.append(f"  range from {key[:3].capitalize():3}   : {rng:.6f} au ({rng * au_km:,.0f} km)")
+    body = "Earth" if key == "earth" else key[:3].capitalize()
+    lines.append(f"  range from {body:5} : {rng:.6f} au ({rng * au_km:,.0f} km)")
     if not elem["bound"]:
-        lines.append(f"  eccentricity     : {elem['e']:.4f}  -> UNBOUND (e > {ECC_UNBOUND})")
-        lines.append("  (arc does not constrain a bound orbit about this planet; not reporting a/P.)")
+        if key == "earth":
+            lines.append(f"  eccentricity     : {elem['e']:.6f}  -> UNBOUND")
+        else:
+            lines.append(f"  eccentricity     : {elem['e']:.4f}  -> UNBOUND (e > {ECC_UNBOUND})")
+            lines.append("  (arc does not constrain a bound orbit about this planet; not reporting a/P.)")
     else:
         def pm(name, unit="", scale=1.0, fmt="{:.6f}"):
             v = elem[name] * scale
@@ -308,17 +350,25 @@ def report(fit, planet):
             if np.isfinite(s):
                 body += " +/- " + fmt.format(s * scale)
             return f"  {name:16s}: {body} {unit}".rstrip()
-        a_km = elem["a"] * au_km
-        lines.append(f"  a               : {elem['a']:.6f} au ({a_km:,.0f} km)"
-                     + (f"  +/- {sig['a'] * au_km:,.0f} km" if np.isfinite(sig.get('a', float('nan'))) else ""))
+        if key == "earth":
+            lines.append(pm("a", "km", au_km, "{:,.3f}"))
+        else:
+            a_km = elem["a"] * au_km
+            lines.append(f"  a               : {elem['a']:.6f} au ({a_km:,.0f} km)"
+                         + (f"  +/- {sig['a'] * au_km:,.0f} km" if np.isfinite(sig.get('a', float('nan'))) else ""))
         lines.append(pm("e", fmt="{:.5f}"))
         lines.append(pm("i", "deg", fmt="{:.4f}"))
         lines.append(pm("asc_node", "deg", fmt="{:.4f}"))
         lines.append(pm("arg_per", "deg", fmt="{:.4f}"))
         lines.append(pm("M", "deg", fmt="{:.4f}"))
-        lines.append(f"  q / Q           : {elem['q']:.6f} / {elem['Q']:.6f} au")
-        if np.isfinite(elem["P"]):
-            lines.append(f"  period          : {elem['P'] * 365.25:.2f} d ({elem['P']:.4f} yr)")
+        if key == "earth":
+            lines.append(pm("q", "km", au_km, "{:,.3f}"))
+            lines.append(pm("Q", "km", au_km, "{:,.3f}"))
+            lines.append(pm("P", "d", 365.25))
+        else:
+            lines.append(f"  q / Q           : {elem['q']:.6f} / {elem['Q']:.6f} au")
+            if np.isfinite(elem["P"]):
+                lines.append(f"  period          : {elem['P'] * 365.25:.2f} d ({elem['P']:.4f} yr)")
     if not is_validated(key):
         lines.append("  NOTE: inner-planet center is UNVALIDATED in v1 (validated: "
                      + ", ".join(GIANTS) + ").")

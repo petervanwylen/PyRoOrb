@@ -600,7 +600,8 @@ def to_eightline(fit, precision=5, perih_time=True, about=None):
         lines.append(s)
 
     if about:
-        lines.append("# Center: %s system barycentre, J2000 ecliptic" % about.capitalize())
+        from pyroorb.planetocentric import center_label
+        lines.append("# Center: %s, J2000 ecliptic" % center_label(about))
         if fit.center_held:
             lines.append("# Note: " + HELD_NOTE)
     return "\n".join(lines)
@@ -670,13 +671,13 @@ def state_vector_document(fit, about=None):
     FittedOrbit._fit_param_inverse) -- so it is the right covariance for the six
     even though the solved parameter vector is longer.
 
-    ``about`` a planet: position and velocity relative to its system barycentre (DE440). The
+    ``about`` a planet: position and velocity relative to its DE440 origin (geocentre for Earth). The
     covariance is the same one, the planet's state being known.
     """
     import numpy as np
     state_eq = np.asarray(fit.state(), dtype=float)[:6]
     if about:
-        from pyroorb.planetocentric import planet_helio_state
+        from pyroorb.planetocentric import center_label, planet_helio_state
         state_eq = state_eq - planet_helio_state(about, fit.epoch_jd())
     cov_eq = np.asarray(fit.covariance_matrix("state"), dtype=float)[:6, :6]
     M = _eq_to_ecl_6x6()
@@ -694,7 +695,7 @@ def state_vector_document(fit, about=None):
             "mjd_tdb": float(epoch - 2400000.5),
             "calendar": "%d %s %.6f TT" % (ey, _MONTHS[em - 1], ed),
         },
-        "center": f"{about.capitalize()} system barycentre" if about else "Sun (heliocentric)",
+        "center": center_label(about) if about else "Sun (heliocentric)",
         "units": {"position": "au", "velocity": "au/day"},
         "covariance_order": list(_STATE_KEYS),
         "equatorial_J2000": _state_block(state_eq, cov_eq),

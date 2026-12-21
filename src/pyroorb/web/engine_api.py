@@ -448,7 +448,7 @@ def _planetocentric_block(fit):
             "class": pc.classify(elem),
             "bound": bool(elem["bound"]),
             "range_au": _safe(elem["planetocentric_range_au"]),
-            "frame": f"J2000 ecliptic ({center.capitalize()} system barycentre)",
+            "frame": f"J2000 ecliptic ({pc.center_label(center)})",
             "validated": pc.is_validated(center),
             # the arc alone does not fix the distance from the planet: the solve holds it
             "held": bool(fit.center_held),

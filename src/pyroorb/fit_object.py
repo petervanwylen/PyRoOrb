@@ -4822,7 +4822,9 @@ class FittedOrbit:
     # --- state + covariance getters -------------------------------------
     def state_vector(self):
         """Heliocentric equatorial (au, au/day): (position, velocity)."""
-        return self._state[:3].copy(), self._state[3:].copy()
+        # The full state can end in fitted force coefficients. Including A1 in velocity
+        # makes the two vectors different lengths and prevents planetocentric reporting.
+        return self._state[:3].copy(), self._state[3:6].copy()
     def state(self):
         """The fitted state at the epoch (:meth:`epoch_jd`, TDB).
 

@@ -684,7 +684,8 @@ def osculating_elements(state, epoch, *, center="sun"):
         The state's time (a bare number is a UTC Julian date, as everywhere).
     center : str, default "sun"
         ``"sun"``, or a planet (``"jupiter"`` ...) for planetocentric elements with that
-        planet's GM.
+        planet's GM. For ``"earth"`` the origin and GM are Earth's alone. The reference
+        plane remains the J2000 ecliptic. Pass a TDB ``Time`` for a fit's ``epoch_jd()``.
 
     Returns
     -------

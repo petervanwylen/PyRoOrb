@@ -112,13 +112,13 @@ def _widths(planet, t0, r):
     """The prior's widths: a third of the Hill radius, and the circular speed at the offset."""
     hill = pc.hill_radius_au(planet, t0)
     d = min(max(float(np.linalg.norm(r)), 0.01 * hill), hill)
-    return HOLD_Z_HILL * hill, math.sqrt(pc.planet_gm(planet) / d)
+    return HOLD_Z_HILL * hill, math.sqrt(pc.search_gm(planet) / d)
 
 
 def _starts(ev, planet, idx, frame):
     """Starting states on the (z, vz) grid of the bound region."""
     los, P, r, v = frame
-    gm, hill = pc.planet_gm(planet), pc.hill_radius_au(planet, ev.t0)
+    gm, hill = pc.search_gm(planet), pc.hill_radius_au(planet, ev.t0)
     rp, vp2 = max(float(np.linalg.norm(r)), 1e-5), float(v @ v)
     # bound out to the distance whose escape speed is the measured transverse speed
     dmax = min(hill, 2.0 * gm / vp2 if vp2 > 0 else hill)
@@ -140,8 +140,8 @@ def cost(ev, state, mask):
 
 
 def is_bound(state, t0, planet):
-    """Bound to the planet and inside its Hill sphere."""
-    d = pc.planetocentric_elements(state, t0, planet)
+    """Trial screen for a bound start within the Hill sphere, using the grid scale."""
+    d = pc.planetocentric_elements(state, t0, planet, for_search=True)
     return d["bound"] and d["e"] < 1.0 and \
         d["planetocentric_range_au"] < pc.hill_radius_au(planet, t0)
 
